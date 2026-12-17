@@ -5,6 +5,7 @@
  */
 
 import type { IntentConstraints } from "../db/repo/activeIntentRepo";
+import { extractIntentScenes } from "../library/sceneTaxonomy";
 
 export type ParsedIntent = {
   /** True when utterance cancels an active sticky intent. */
@@ -39,14 +40,6 @@ const GENRE_RULES: Array<{ re: RegExp; tag: string }> = [
   { re: /古风|國風|国风/i, tag: "古风" },
 ];
 
-const SCENE_RULES: Array<{ re: RegExp; tag: string }> = [
-  { re: /深夜|夜里|夜裡|失眠/i, tag: "深夜" },
-  { re: /雨天|下雨/i, tag: "雨天" },
-  { re: /开车|開車|驾驶|駕駛/i, tag: "驾驶" },
-  { re: /工作|学习|學習|专注|專注/i, tag: "专注" },
-  { re: /运动|運動|跑步|健身/i, tag: "运动" },
-];
-
 const STICKY_RE = /一直|持续|持續|不停|只要|只放|只听|只聽|接着放|接著放|循环|循環/;
 const CLEAR_RE =
   /别放|別放|不要(?:再)?(?:放|听|聽)|换成别的|換成別的|随便来点|隨便來點|不限语种|不限語種|清空意图|清空意圖|解除(?:这个|這個)?(?:限制|意图|意圖)/;
@@ -73,7 +66,7 @@ export function parseIntent(text: string): ParsedIntent {
     LANGUAGE_RULES.filter((r) => r.re.test(t)).map((r) => r.code),
   );
   const genres = uniq(GENRE_RULES.filter((r) => r.re.test(t)).map((r) => r.tag));
-  const scenes = uniq(SCENE_RULES.filter((r) => r.re.test(t)).map((r) => r.tag));
+  const scenes = extractIntentScenes(t);
 
   const constraints: IntentConstraints = {};
   if (languages.length > 0) constraints.languages = languages;

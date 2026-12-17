@@ -11,7 +11,7 @@ describe("DjAgent.annotate", () => {
           language: "yue",
           genres: ["粤语流行", "ballad"],
           mood: ["温柔"],
-          scenes: ["深夜"],
+          scenes: ["雨夜", "night drive", "随便听"],
           era: "90s",
           vocal: "male",
           energy_check: "low",
@@ -32,6 +32,7 @@ describe("DjAgent.annotate", () => {
     });
     expect(profile.language).toBe("yue");
     expect(profile.genres).toContain("粤语流行");
+    expect(profile.scenes).toEqual(["雨天", "深夜", "驾驶"]);
     expect(profile.one_liner).toContain("计程车");
     expect(profile.model).toBe("dj-v1");
     expect(profile.track_id).toBe("t1");
@@ -52,5 +53,6 @@ describe("DjAgent.annotate", () => {
     expect(profile.language).toBe("other");
     expect(profile.track_id).toBe("t2");
     expect(profile.one_liner.length).toBeGreaterThan(0);
+    expect(profile.model).not.toBe("dj-v1");
   });
 });

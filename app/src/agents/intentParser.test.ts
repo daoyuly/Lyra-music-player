@@ -39,4 +39,9 @@ describe("parseIntent", () => {
     const r = parseIntent("来点雨天适合听的");
     expect(r.constraints.scenes).toEqual(["雨天"]);
   });
+
+  it("extracts both meanings of a rain-night compound and driving aliases", () => {
+    expect(parseIntent("来点雨夜公路歌").constraints.scenes).toEqual(["雨天", "深夜", "驾驶"]);
+    expect(parseIntent("play midnight music").constraints.scenes).toEqual(["深夜"]);
+  });
 });

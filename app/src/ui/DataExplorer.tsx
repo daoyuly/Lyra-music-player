@@ -33,6 +33,9 @@ import * as agentRunsRepo from "../db/repo/agentRunsRepo";
 import type { AgentRun } from "../db/repo/agentRunsRepo";
 import * as productEventsRepo from "../db/repo/productEventsRepo";
 import type { ProductEvent } from "../db/repo/productEventsRepo";
+import * as playbackEventsRepo from "../db/repo/playbackEventsRepo";
+import { PLAYBACK_COOLDOWN_MS, sameRecording, type PlaybackEvent } from "../turn/playbackHistory";
+import { countDistinctRecordings } from "../turn/recommendationPolicy";
 
 type TabId =
   | "playback"
@@ -310,87 +313,99 @@ type PanelProps = {
   onToggle: (id: string) => void;
 };
 
-// "播放记录" — 一行一次播放:时间 / 曲目 / 用户query / 推荐理由 / 特征。
-// 与"对话回合"tab 的区别:这里聚焦"我到底听了什么"这条线,而非 turn 原始 dump。
-// 相邻行同曲会高亮,方便一眼看出"卡在同一首"的情况(见 Orchestrator auto-advance
-// 只排除上一首的已知限制)。
+// 只以音频成功启动记录为准；对话回合仅用于补充请求和推荐理由。
 function PlaybackLogPanel({ expandedId, onToggle }: PanelProps) {
-  const [rows, setRows] = useState<
-    | {
-        turn: DialogueTurn;
+  const [data, setData] = useState<{
+    rows: {
+        event: PlaybackEvent;
+        turn: DialogueTurn | undefined;
         track: LibraryTrack | null;
         features: LibraryFeatures | null;
-      }[]
-    | null
-  >(null);
+      }[];
+    hourlyDistinct: number;
+  } | null>(null);
 
   useEffect(() => {
+    let active = true;
     (async () => {
       try {
-        const turns = await turnRepo.listRecentTurns(200);
-        const songIds = Array.from(
-          new Set(turns.map((t) => t.agent_response.song_id)),
-        );
-        // 曲库通常 <10k 首,一次 listAll 后做 Map 查找,和 LibraryPanel 一致。
-        const [allTracks, features] = await Promise.all([
-          libraryRepo.listAll(),
-          libraryFeaturesRepo.getBatch(songIds),
+        const now = Date.now();
+        const [events, recent] = await Promise.all([
+          playbackEventsRepo.listRecent(200),
+          playbackEventsRepo.listSince(now - PLAYBACK_COOLDOWN_MS),
         ]);
-        const trackMap = new Map(allTracks.map((t) => [t.id, t]));
-        setRows(
-          turns.map((t) => ({
-            turn: t,
-            track: trackMap.get(t.agent_response.song_id) ?? null,
-            features: features.get(t.agent_response.song_id) ?? null,
-          })),
+        const songIds = Array.from(
+          new Set(events.map((e) => e.identity.trackId)),
         );
+        const [turns, allTracks, features] = await Promise.all([
+          turnRepo.listRecentTurns(250).catch(() => []),
+          libraryRepo.listAll().catch(() => []),
+          libraryFeaturesRepo.getBatch(songIds).catch(() => new Map<string, LibraryFeatures>()),
+        ]);
+        if (!active) return;
+        const turnsById = new Map(turns.map((turn) => [turn.id, turn]));
+        const trackMap = new Map(allTracks.map((t) => [t.id, t]));
+        setData({
+          hourlyDistinct: countDistinctRecordings(
+            recent.filter((e) => e.startedAt <= now).map((e) => e.identity),
+          ),
+          rows: events.map((event) => ({
+            event,
+            turn: turnsById.get(event.turnId),
+            track: trackMap.get(event.identity.trackId) ?? null,
+            features: features.get(event.identity.trackId) ?? null,
+          })),
+        });
       } catch {
-        setRows([]);
+        if (active) setData({ rows: [], hourlyDistinct: 0 });
       }
     })();
+    return () => { active = false; };
   }, []);
 
-  if (rows === null) return <Empty label="加载中…" />;
+  if (data === null) return <Empty label="加载中…" />;
+  const { rows, hourlyDistinct } = data;
   if (rows.length === 0) return <Empty label="还没有播放记录" />;
 
   return (
     <>
       <p style={{ opacity: 0.6, marginBottom: "0.75rem" }}>
-        最近 {rows.length} 条播放(新→旧)。相邻行同曲会淡红高亮 —
-        用来看"卡在同一首"的情况。
+        最近 {rows.length} 条播放（新→旧）；过去 60 分钟听了 {hourlyDistinct} 首不同的歌。
+        60 分钟内重播的记录会高亮。
       </p>
       {rows.map((r, i) => {
-        const prev = i > 0 ? rows[i - 1] : null;
-        const repeatOfPrev =
-          prev !== null &&
-          prev.turn.agent_response.song_id === r.turn.agent_response.song_id;
-        const query = r.turn.user_utterance.content;
+        const { event, turn } = r;
+        const repeat = rows.slice(i + 1).some(({ event: older }) =>
+          event.startedAt - older.startedAt < PLAYBACK_COOLDOWN_MS &&
+          sameRecording(event.identity, older.identity),
+        );
+        const query = turn?.user_utterance.content;
         const isProactive =
-          r.turn.user_utterance.modality === "proactive-open";
+          turn?.user_utterance.modality === "proactive-open";
         const f = r.features;
         const featStr = f
-          ? `bpm ${f.bpm ?? "—"} · energy ${(f.energy ?? 0).toFixed(2)} · valence ${(f.valence ?? 0).toFixed(2)}`
+          ? `bpm ${f.bpm ?? "—"} · 能量 ${f.energy?.toFixed(2) ?? "—"} · 频谱亮度 ${f.valence?.toFixed(2) ?? "—"}`
           : "no features";
         return (
           <RowShell
-            key={r.turn.id}
-            id={r.turn.id}
-            expanded={expandedId === r.turn.id}
+            key={event.turnId}
+            id={event.turnId}
+            expanded={expandedId === event.turnId}
             onToggle={onToggle}
             summary={
               <div
                 data-testid={
-                  repeatOfPrev ? "playback-row-repeat" : "playback-row"
+                  repeat ? "playback-row-repeat" : "playback-row"
                 }
                 style={{
                   display: "flex",
                   gap: "0.75rem",
                   alignItems: "baseline",
-                  background: repeatOfPrev
+                  background: repeat
                     ? "rgba(229, 115, 115, 0.10)"
                     : undefined,
-                  margin: repeatOfPrev ? "-0.75rem -1rem" : undefined,
-                  padding: repeatOfPrev ? "0.75rem 1rem" : undefined,
+                  margin: repeat ? "-0.75rem -1rem" : undefined,
+                  padding: repeat ? "0.75rem 1rem" : undefined,
                 }}
               >
                 <span
@@ -400,22 +415,12 @@ function PlaybackLogPanel({ expandedId, onToggle }: PanelProps) {
                     fontVariantNumeric: "tabular-nums",
                   }}
                 >
-                  {formatTs(r.turn.timestamp)}
+                  {formatTs(event.startedAt)}
                 </span>
                 <span style={{ flex: 1.4 }}>
-                  {r.track ? (
-                    <>
-                      <strong>{songDisplayTitle(r.track)}</strong>
-                      {" — "}
-                      <span style={{ opacity: 0.7 }}>
-                        {r.track.artist ?? "(无艺人)"}
-                      </span>
-                    </>
-                  ) : (
-                    <em style={{ opacity: 0.5 }}>
-                      (missing track {r.turn.agent_response.song_id.slice(0, 8)}…)
-                    </em>
-                  )}
+                  <strong>{event.identity.title || (r.track ? songDisplayTitle(r.track) : "未知曲目")}</strong>
+                  {" — "}
+                  <span style={{ opacity: 0.7 }}>{event.identity.artist ?? r.track?.artist ?? "(无艺人)"}</span>
                 </span>
                 <span style={{ flex: 1, opacity: 0.75 }}>
                   {isProactive ? (
@@ -427,7 +432,7 @@ function PlaybackLogPanel({ expandedId, onToggle }: PanelProps) {
                   )}
                 </span>
                 <span style={{ flex: 1.2, opacity: 0.7 }}>
-                  {r.turn.agent_response.rationale || (
+                  {turn?.agent_response.rationale || (
                     <em style={{ opacity: 0.5 }}>(no rationale)</em>
                   )}
                 </span>
@@ -443,6 +448,7 @@ function PlaybackLogPanel({ expandedId, onToggle }: PanelProps) {
               </div>
             }
             detail={{
+              event,
               turn: r.turn,
               track: r.track,
               features: r.features,

@@ -1,9 +1,15 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import { DataExplorer } from "./DataExplorer";
+import * as playbackEventsRepo from "../db/repo/playbackEventsRepo";
+import type { PlaybackEvent } from "../turn/playbackHistory";
 
 vi.mock("../db/repo/turnRepo", () => ({
   listRecentTurns: vi.fn(() => Promise.resolve([])),
+}));
+vi.mock("../db/repo/playbackEventsRepo", () => ({
+  listRecent: vi.fn(async () => []),
+  listSince: vi.fn(async () => []),
 }));
 vi.mock("../db/repo/lyricsEmbeddingsRepo", () => ({
   countCoverage: vi.fn(() =>
@@ -93,6 +99,23 @@ describe("DataExplorer", () => {
     await waitFor(() =>
       expect(screen.getByText(/还没有播放记录/)).toBeInTheDocument(),
     );
+  });
+
+  it("counts confirmed recordings, highlighting a renamed repeat even without a dialogue turn", async () => {
+    const now = Date.now();
+    const event = (id: string, title: string, elapsed: number): PlaybackEvent => ({
+      turnId: `turn-${id}`, startedAt: now - elapsed,
+      identity: { trackId: id, path: `/${id}.wav`, title, artist: "Ada", album: null, durationMs: 180_000 },
+    });
+    const plays = [
+      event("copy", "Ｒａｉｎ", 1_000), event("different", "Other", 2_000), event("original", "Rain", 3_000),
+    ];
+    vi.mocked(playbackEventsRepo.listRecent).mockResolvedValueOnce(plays);
+    vi.mocked(playbackEventsRepo.listSince).mockResolvedValueOnce(plays);
+    render(<DataExplorer open={true} onClose={() => {}} />);
+    expect(await screen.findByText(/过去 60 分钟听了 2 首/)).toBeInTheDocument();
+    expect(screen.getByTestId("playback-row-repeat")).toHaveTextContent("Ｒａｉｎ");
+    expect(screen.getAllByTestId("playback-row")).toHaveLength(2);
   });
 
   it("lyrics_emb tab shows coverage stats", async () => {

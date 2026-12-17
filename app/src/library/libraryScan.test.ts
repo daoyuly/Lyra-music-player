@@ -22,6 +22,15 @@ vi.mock("../providers/embeddingProvider", () => ({
   createEmbeddingProvider: async () => null,
 }));
 
+const upsertFeaturesMock = vi.fn();
+const annotateProfilesMock = vi.fn();
+vi.mock("../db/repo/libraryFeaturesRepo", () => ({
+  upsert: (...args: unknown[]) => upsertFeaturesMock(...args),
+}));
+vi.mock("./annotateProfiles", () => ({
+  annotateProfilesForTracks: (...args: unknown[]) => annotateProfilesMock(...args),
+}));
+
 import { scanLibrary, importLibrary, extractLyricsForTracks } from "./libraryScan";
 import type { LibraryTrack } from "../types";
 
@@ -33,6 +42,9 @@ beforeEach(() => {
   listAllMock.mockResolvedValue([]);
   deleteTrackCascadeMock.mockReset();
   deleteTrackCascadeMock.mockResolvedValue(undefined);
+  upsertFeaturesMock.mockReset();
+  annotateProfilesMock.mockReset();
+  annotateProfilesMock.mockResolvedValue(0);
 });
 
 describe("libraryScan", () => {
@@ -124,5 +136,37 @@ describe("libraryScan", () => {
     ];
     const n = await extractLyricsForTracks(tracks);
     expect(n).toBe(0);
+  });
+
+  it("persists local features before submitting optional DJ annotation without blocking import", async () => {
+    let finishWrite!: () => void;
+    let startWrite!: () => void;
+    let startAnnotation!: () => void;
+    const writing = new Promise<void>((resolve) => { startWrite = resolve; });
+    const annotating = new Promise<void>((resolve) => { startAnnotation = resolve; });
+    upsertFeaturesMock.mockImplementationOnce(() => {
+      startWrite();
+      return new Promise<void>((resolve) => { finishWrite = resolve; });
+    });
+    annotateProfilesMock.mockImplementationOnce(async () => { startAnnotation(); return 0; });
+    invokeMock.mockResolvedValueOnce([
+      { path: "/lib/audio.mp3", title: null, artist: null, album: null, duration_ms: null },
+    ]).mockResolvedValueOnce({
+      bpm: 0, energy: 0, valence: 0, duration_ms: 0,
+      analysis_version: 2, acoustics: { coverage: "missing" },
+    });
+    findByPathMock.mockResolvedValue(null);
+    expect(await importLibrary("/lib")).toEqual({ imported: 1, pruned: 0 });
+    await writing;
+    try {
+      expect(annotateProfilesMock).not.toHaveBeenCalled();
+      expect(upsertFeaturesMock).toHaveBeenCalledWith(
+        expect.objectContaining({ analysis_version: 2, acoustics: { coverage: "missing" } }),
+      );
+    } finally {
+      finishWrite();
+    }
+    await annotating;
+    expect(annotateProfilesMock).toHaveBeenCalledOnce();
   });
 });

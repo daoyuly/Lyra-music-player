@@ -1,6 +1,7 @@
 // trackProfilesRepo — DJ agent song characteristic archives
 
 import { getDb } from "../client";
+import { normalizeScenes } from "../../library/sceneTaxonomy";
 
 export type TrackLanguage =
   | "yue"
@@ -23,6 +24,7 @@ export type TrackProfile = {
   one_liner: string;
   annotated_at: number;
   model: string;
+  feature_version?: number;
 };
 
 type Row = {
@@ -37,7 +39,11 @@ type Row = {
   one_liner: string;
   annotated_at: number;
   model: string;
+  feature_version?: number;
 };
+
+const COLUMNS = `track_id, language, genres_json, mood_json, scenes_json, era,
+                 vocal, energy_check, one_liner, annotated_at, model, feature_version`;
 
 function parseJsonArray(s: string): string[] {
   try {
@@ -54,23 +60,22 @@ function fromRow(r: Row): TrackProfile {
     language: (r.language as TrackLanguage) || "other",
     genres: parseJsonArray(r.genres_json),
     mood: parseJsonArray(r.mood_json),
-    scenes: parseJsonArray(r.scenes_json),
+    scenes: normalizeScenes(parseJsonArray(r.scenes_json)),
     era: r.era,
     vocal: (r.vocal as TrackProfile["vocal"]) || "other",
     energy_check: (r.energy_check as TrackProfile["energy_check"]) || "mid",
     one_liner: r.one_liner ?? "",
     annotated_at: r.annotated_at,
     model: r.model,
+    feature_version: r.feature_version ?? 0,
   };
 }
 
 export async function upsert(p: TrackProfile): Promise<void> {
   const db = await getDb();
   await db.execute(
-    `INSERT INTO library_track_profiles
-       (track_id, language, genres_json, mood_json, scenes_json, era,
-        vocal, energy_check, one_liner, annotated_at, model)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO library_track_profiles (${COLUMNS})
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(track_id) DO UPDATE SET
        language = excluded.language,
        genres_json = excluded.genres_json,
@@ -81,19 +86,22 @@ export async function upsert(p: TrackProfile): Promise<void> {
        energy_check = excluded.energy_check,
        one_liner = excluded.one_liner,
        annotated_at = excluded.annotated_at,
-       model = excluded.model`,
+       model = excluded.model,
+       feature_version = excluded.feature_version
+     WHERE excluded.feature_version >= library_track_profiles.feature_version`,
     [
       p.track_id,
       p.language,
       JSON.stringify(p.genres),
       JSON.stringify(p.mood),
-      JSON.stringify(p.scenes),
+      JSON.stringify(normalizeScenes(p.scenes)),
       p.era,
       p.vocal,
       p.energy_check,
       p.one_liner,
       p.annotated_at,
       p.model,
+      p.feature_version ?? 0,
     ],
   );
 }
@@ -101,9 +109,7 @@ export async function upsert(p: TrackProfile): Promise<void> {
 export async function getByTrackId(id: string): Promise<TrackProfile | null> {
   const db = await getDb();
   const rows = await db.select<Row[]>(
-    `SELECT track_id, language, genres_json, mood_json, scenes_json, era,
-            vocal, energy_check, one_liner, annotated_at, model
-     FROM library_track_profiles WHERE track_id = ?`,
+    `SELECT ${COLUMNS} FROM library_track_profiles WHERE track_id = ?`,
     [id],
   );
   return rows.length === 0 ? null : fromRow(rows[0]);
@@ -114,9 +120,7 @@ export async function getBatch(ids: string[]): Promise<Map<string, TrackProfile>
   const db = await getDb();
   const placeholders = ids.map(() => "?").join(",");
   const rows = await db.select<Row[]>(
-    `SELECT track_id, language, genres_json, mood_json, scenes_json, era,
-            vocal, energy_check, one_liner, annotated_at, model
-     FROM library_track_profiles WHERE track_id IN (${placeholders})`,
+    `SELECT ${COLUMNS} FROM library_track_profiles WHERE track_id IN (${placeholders})`,
     ids,
   );
   const out = new Map<string, TrackProfile>();
@@ -124,16 +128,18 @@ export async function getBatch(ids: string[]): Promise<Map<string, TrackProfile>
   return out;
 }
 
-/** Track ids in library_tracks that have no profile yet (or stale model). */
-export async function listMissing(model?: string): Promise<string[]> {
+/** Track ids with no profile, stale annotations, or newly available acoustic evidence. */
+export async function listMissing(model?: string, featureVersion = 0): Promise<string[]> {
   const db = await getDb();
   if (model) {
     const rows = await db.select<{ id: string }[]>(
       `SELECT t.id FROM library_tracks t
        LEFT JOIN library_track_profiles p ON p.track_id = t.id
+       LEFT JOIN library_features f ON f.track_id = t.id
        WHERE p.track_id IS NULL OR p.model != ?
+         OR (f.analysis_version = ? AND f.acoustics_json IS NOT NULL AND p.feature_version < f.analysis_version)
        ORDER BY t.added_at DESC`,
-      [model],
+      [model, featureVersion],
     );
     return rows.map((r) => r.id);
   }

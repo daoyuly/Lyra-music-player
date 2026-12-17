@@ -96,13 +96,15 @@ function buildBrief(i: CompanionInput): string {
         c.album ?? "-"
       } · ${c.duration_ms ? Math.round(c.duration_ms / 1000) + "s" : "-"}`;
       const p = i.candidateProfiles?.get(c.id);
-      if (!p) return base;
       const bits = [
-        p.language,
-        p.genres.slice(0, 2).join("/"),
-        p.one_liner,
+        p?.language,
+        p?.genres.slice(0, 2).join("/"),
+        p?.mood.length ? `情绪：${p.mood.join("/")}` : undefined,
+        p?.scenes.length ? `场景：${p.scenes.join("/")}` : undefined,
+        i.candidateEvidence?.get(c.id),
+        p?.one_liner,
       ].filter(Boolean);
-      return `${base} · ${bits.join(" · ")}`;
+      return bits.length ? `${base} · ${bits.join(" · ")}` : base;
     })
     .join("\n");
 
@@ -307,7 +309,9 @@ export class CompanionAgent {
       skipRatio,
       inputHesitation,
     );
-    const rankedCandidates = rankByShift(
+    // The current recommendation policy already made a weighted shortlist.
+    // Keep that order so shift heuristics don't override scene fit/diversity.
+    const rankedCandidates = input.candidateEvidence ? input.candidates : rankByShift(
       input.candidates,
       recommendedShift,
       pad,

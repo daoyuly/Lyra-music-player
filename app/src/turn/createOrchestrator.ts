@@ -8,6 +8,7 @@ import * as shiftFeedbackRepo from "../db/repo/shiftFeedbackRepo";
 import * as libraryFeaturesRepo from "../db/repo/libraryFeaturesRepo";
 import * as activeIntentRepo from "../db/repo/activeIntentRepo";
 import * as trackProfilesRepo from "../db/repo/trackProfilesRepo";
+import * as playbackEventsRepo from "../db/repo/playbackEventsRepo";
 import { playFile, stopPlayback } from "../audio/player";
 import { ShowAgent } from "../show/ShowAgent";
 import { BoundaryAgent } from "../show/BoundaryAgent";
@@ -81,7 +82,7 @@ export function createDefaultOrchestrator(opts?: {
       listAll: () => libraryRepo.listAll(),
     },
     libraryFeaturesRepo: { getBatch: (ids) => libraryFeaturesRepo.getBatch(ids) },
-    turnRepo: { listRecentTurns: (n) => turnRepo.listRecentTurns(n) },
+    turnRepo: { listRecentTurns: turnRepo.listRecentPlayedTurns },
     soulStore,
   });
   companion.setToolContextFactory(toolContextFactory);
@@ -102,6 +103,7 @@ export function createDefaultOrchestrator(opts?: {
       setTurnLatency: turnRepo.setTurnLatency,
     },
     audio,
+    playbackHistoryRepo: playbackEventsRepo,
     eventBus: perceptionBus,
     shiftFeedbackRepo: { insert: shiftFeedbackRepo.insert },
     libraryFeaturesRepo: { getBatch: libraryFeaturesRepo.getBatch },

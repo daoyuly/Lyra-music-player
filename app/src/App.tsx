@@ -5,6 +5,7 @@ import { HomeView } from "./home/HomeView";
 import { bootProviders } from "./providers/boot";
 import { createDefaultOrchestrator } from "./turn/createOrchestrator";
 import type { Orchestrator } from "./turn/Orchestrator";
+import { refillLocalAnalysis } from "./library/extractFeatures";
 import { bindGlobalKeys } from "./home/keyboard";
 import { reflectNow } from "./reflect/trigger";
 import { readMemoryFile } from "./memory/fileIO";
@@ -195,6 +196,13 @@ function App() {
     [bootDone, air.showVoice],
   );
 
+  useEffect(() => {
+    if (!bootDone) return;
+    // Analyze older local files on upgrade without blocking playback or using a provider.
+    void refillLocalAnalysis()
+      .catch((error) => console.warn("[lyra] local song analysis refill failed:", error));
+  }, [bootDone]);
+
   const runProactiveEngineTick = useCallback(async (todayFirstOpen: boolean) => {
     const engine = proactiveEngineRef.current;
     if (!engine) return;
@@ -269,10 +277,10 @@ function App() {
     if (!orchestrator) return;
     let unlisten: (() => void) | null = null;
     let cancelled = false;
-    onSongComplete(() => {
+    onSongComplete((playbackId) => {
       if (!orchestrator) return;
       // Fire and forget — the orchestrator handles its own errors.
-      void orchestrator.onSongComplete();
+      void orchestrator.onSongComplete(playbackId);
     })
       .then((off) => {
         if (cancelled) off();

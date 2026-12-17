@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { Orchestrator, SHOW_TALK_BEFORE_PLAY_MS } from "./Orchestrator";
+import { mockRankedLibrary } from "./mockRankedLibrary";
 import type { CurrentEmotion, LibraryTrack } from "../types";
 import type { ShowBrief } from "../show/ShowAgent";
 import * as memoryContext from "../memory/context";
@@ -39,6 +40,12 @@ function duo(songId: string) {
   };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   memoryContext.setMemoryContext(EMPTY_MEMORY);
@@ -50,6 +57,152 @@ afterEach(() => {
 });
 
 describe("Orchestrator show", () => {
+  it("does not publish an in-flight automatic playback over a newly requested show", async () => {
+    const a = track("a", "对话"), b = track("b", "旧续播"), c = track("c", "新节目");
+    const entered = deferred<void>();
+    const nativeStart = deferred<number>();
+    const order: string[] = [];
+    const orc = new Orchestrator({
+      emotion: { analyze: vi.fn(async () => emotion) },
+      companion: { choose: vi.fn(async () => ({ song_id: a.id, needed_shift: "陪着", rationale: "", target_profile: "" })) },
+      library: mockRankedLibrary(vi.fn(async (target: string) => target.includes("新节目") ? [c] : [a, b])),
+      soulStore: { load: vi.fn(async () => ({})) },
+      audio: {
+        playFile: vi.fn(async (path: string) => {
+          if (path === b.path) {
+            entered.resolve();
+            const id = await nativeStart.promise;
+            order.push("late-start");
+            return id;
+          }
+          return 1;
+        }),
+        stop: vi.fn(async () => { order.push("stop"); }),
+      },
+      turnRepo: { insertTurn: vi.fn(async () => {}) },
+      showAgent: { write: vi.fn(async () => [duo(c.id)]) },
+    } as any);
+    const states: string[] = [];
+    orc.subscribe((state) => { if (state.kind === "playing") states.push(state.song.id); });
+    await orc.onUserInput("开始");
+    const continuation = orc.onSongComplete(1);
+    await entered.promise;
+    const show = orc.onUserInput("/show 新节目");
+    nativeStart.resolve(2);
+    await Promise.all([show, continuation]);
+    expect(orc.getState()).toMatchObject({ kind: "show-talk", song: c });
+    expect(states).toEqual([a.id]);
+    expect(order[order.length - 1]).toBe("stop");
+  });
+
+  it("keeps the explicit language after the show has used every eligible recording", async () => {
+    const cantonese = track("yue", "粤语"), mandarin = track("cmn", "国语");
+    const prefilter = vi.fn(async (
+      _target: string, _pad: unknown, _limit?: number, _excluded?: ReadonlySet<string>,
+      intent?: { constraints: { languages?: string[] } },
+    ) => intent?.constraints.languages?.includes("yue") ? [cantonese] : [mandarin, cantonese]);
+    const playFile = vi.fn(async () => 1);
+    const orc = new Orchestrator({
+      emotion: { analyze: vi.fn(async () => emotion) },
+      library: mockRankedLibrary(prefilter),
+      audio: { playFile, stop: vi.fn(async () => {}) },
+      turnRepo: { insertTurn: vi.fn(async () => {}) },
+      showAgent: { write: vi.fn(async () => [duo(cantonese.id)]) },
+    } as any);
+    await orc.onUserInput("/show 粤语");
+    await orc.onUserInput("");
+    await orc.onSongComplete(1);
+    expect(orc.getState()).toMatchObject({ kind: "playing", song: cantonese });
+    expect(playFile.mock.calls).toEqual([[cantonese.path, null], [cantonese.path, null]]);
+  });
+
+  it("does not launch a paused show beat after the show is closed during turn insertion", async () => {
+    const a = track("a", "雨");
+    const inserting = deferred<void>();
+    const save = deferred<void>();
+    const playFile = vi.fn(async () => 1);
+    const orc = new Orchestrator({
+      emotion: { analyze: vi.fn(async () => emotion) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
+      audio: { playFile, stop: vi.fn(async () => {}) },
+      turnRepo: { insertTurn: vi.fn(async () => { inserting.resolve(); await save.promise; }) },
+      showAgent: { write: vi.fn(async () => [duo(a.id)]) },
+    } as any);
+    await orc.onUserInput("/show 雨天");
+    const playback = orc.onUserInput("");
+    await inserting.promise;
+    await orc.onUserInput("/show off");
+    save.resolve();
+    await playback;
+    expect(orc.getState().kind).toBe("idle");
+    expect(playFile).not.toHaveBeenCalled();
+  });
+
+  it("discards an in-flight show extension after close and still continues with music", async () => {
+    const a = track("a", "节目"), b = track("b", "后续歌曲");
+    const entered = deferred<void>();
+    const next = deferred<ReturnType<typeof duo>[]>();
+    const write = vi.fn(async (brief: ShowBrief) => {
+      if (!brief.continuing) return [duo(a.id)];
+      entered.resolve();
+      return next.promise;
+    });
+    const playFile = vi.fn(async () => 1);
+    const orc = new Orchestrator({
+      emotion: { analyze: vi.fn(async () => emotion) },
+      library: mockRankedLibrary(vi.fn(async () => [a, b])),
+      audio: { playFile, stop: vi.fn(async () => {}) },
+      turnRepo: { insertTurn: vi.fn(async () => {}) },
+      showAgent: { write },
+    } as any);
+    await orc.onUserInput("/show 夜色");
+    await orc.onUserInput("");
+    const completion = orc.onSongComplete(1);
+    await entered.promise;
+    await orc.onUserInput("/show off");
+    await completion;
+    next.resolve([duo(b.id)]);
+    expect(playFile).toHaveBeenLastCalledWith(b.path, null);
+    expect(orc.getState()).toMatchObject({ kind: "playing", song: b });
+  });
+
+  it("does not reopen a show whose initial rundown was closed while being generated", async () => {
+    const a = track("a", "雨");
+    const entered = deferred<void>();
+    const draft = deferred<ReturnType<typeof duo>[]>();
+    const orc = new Orchestrator({
+      emotion: { analyze: vi.fn(async () => emotion) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
+      audio: { playFile: vi.fn(), stop: vi.fn(async () => {}) },
+      showAgent: { write: vi.fn(async () => { entered.resolve(); return draft.promise; }) },
+    } as any);
+    const show = orc.onUserInput("/show 雨天");
+    await entered.promise;
+    await orc.onUserInput("/show off");
+    draft.resolve([duo(a.id)]);
+    await show;
+    expect(orc.getState().kind).toBe("idle");
+  });
+
+  it("only starts and records a show beat once when two play requests overlap", async () => {
+    const a = track("a", "雨");
+    const record = vi.fn(async () => {});
+    const playFile = vi.fn(async () => {});
+    const orc = new Orchestrator({
+      emotion: { analyze: vi.fn(async () => emotion) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
+      audio: { playFile, stop: vi.fn(async () => {}) },
+      turnRepo: { insertTurn: vi.fn(async () => {}) },
+      playbackHistoryRepo: { record, listSince: async () => [] },
+      showAgent: { write: vi.fn(async () => [duo("a")]) },
+    } as any);
+    await orc.onUserInput("/show 雨天");
+    await Promise.all([orc.onUserInput(""), orc.onUserInput("")]);
+    expect(playFile).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledOnce();
+    expect(orc.getState().kind).toBe("playing");
+  });
+
   it("shows the lines before playing, then the next beat after the song", async () => {
     const a = track("a", "雨");
     const b = track("b", "晴");
@@ -58,7 +211,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter: vi.fn(async () => [a, b]) },
+      library: mockRankedLibrary(vi.fn(async () => [a, b])),
       soulStore: { load: vi.fn(async () => ({ dynamic_mood: { current_pad: emotion.pad } })) },
       turnRepo: { insertTurn: vi.fn(async () => {}), updateTurn: vi.fn(async () => {}) },
       audio,
@@ -110,7 +263,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter: vi.fn(async () => [a, b]) },
+      library: mockRankedLibrary(vi.fn(async () => [a, b])),
       soulStore: { load, apply },
       turnRepo: { insertTurn: vi.fn(async () => {}), updateTurn: vi.fn(async () => {}) },
       audio: { playFile: vi.fn(async () => {}), stop: vi.fn(async () => {}) },
@@ -136,7 +289,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter },
+      library: mockRankedLibrary(prefilter),
       soulStore: { load: vi.fn(async () => ({})) },
       turnRepo: { insertTurn: vi.fn(async () => {}), updateTurn: vi.fn(async () => {}) },
       audio,
@@ -164,7 +317,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter: vi.fn(async () => [a]) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
       soulStore: { load: vi.fn(async () => ({})) },
       turnRepo: { insertTurn: vi.fn(async () => {}) },
       audio: { playFile: vi.fn(async () => {}), stop: vi.fn(async () => {}) },
@@ -189,7 +342,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter: vi.fn(async () => [a]) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
       soulStore: { load: vi.fn(async () => ({})) },
       turnRepo: { insertTurn: vi.fn(async () => {}) },
       audio,
@@ -218,7 +371,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter: vi.fn(async () => [a]) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
       soulStore: { load: vi.fn(async () => ({})) },
       turnRepo: { insertTurn: vi.fn(async () => {}) },
       audio,
@@ -250,7 +403,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose },
-      library: { prefilter: vi.fn(async () => [a, b, c]) },
+      library: mockRankedLibrary(vi.fn(async () => [a, b, c])),
       soulStore: { load: vi.fn(async () => ({ dynamic_mood: { current_pad: emotion.pad } })) },
       turnRepo: { insertTurn: vi.fn(async () => {}), updateTurn: vi.fn(async () => {}) },
       audio,
@@ -286,7 +439,7 @@ describe("Orchestrator show", () => {
     const orc = new Orchestrator({
       emotion: { analyze: vi.fn(async () => emotion) },
       companion: { choose: vi.fn() },
-      library: { prefilter: vi.fn(async () => [a]) },
+      library: mockRankedLibrary(vi.fn(async () => [a])),
       soulStore: { load: vi.fn(async () => ({})) },
       turnRepo: { insertTurn: vi.fn(async () => {}) },
       audio: { playFile: vi.fn(async () => {}), stop: vi.fn(async () => {}) },

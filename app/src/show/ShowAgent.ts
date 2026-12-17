@@ -74,6 +74,8 @@ function buildUserMessage(brief: ShowBrief): string {
   } else if (brief.steer) {
     lines.push(`听众插话，从这里起重写后面: ${brief.steer}`);
   }
+  const maxBeats = Math.min(brief.candidates.length, brief.steer && !brief.continuing ? 3 : 4);
+  lines.push(`本段最多 ${maxBeats} 拍。候选不足就少写，不要重复或编造曲目。`);
   const labels = brief.emotionLabels.filter(Boolean).join("、");
   lines.push(
     `情绪: ${labels || "未命名"} (p=${brief.pad.p.toFixed(2)} a=${brief.pad.a.toFixed(2)} d=${brief.pad.d.toFixed(2)})`,
@@ -112,6 +114,7 @@ export class ShowAgent {
   }
 
   async write(brief: ShowBrief): Promise<ShowBeat[]> {
+    if (brief.candidates.length === 0) return [];
     const allowed = new Set(brief.candidates.map((c) => c.id));
     const messages: ChatMessage[] = [
       { role: "system", content: SYSTEM },

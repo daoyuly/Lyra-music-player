@@ -1,12 +1,7 @@
-//! audio_features — Sprint 9
-//!
-//! Cheap DSP-only feature extraction: RMS energy + spectral centroid.
-//! No BPM (deferred v0.2.1). No lyrics embedding (Sprint 10).
-//!
-//! Design constraint: every extraction is best-effort. Any decode or DSP
-//! error at the command layer yields an error to the caller, and the TS
-//! integration silently drops the row so the library import isn't blocked.
+//! Local DSP over bounded intro, middle and tail windows.
+//! A failed seek leaves that window unavailable; we do not decode through the gap.
 
+use lofty::{config::ParseOptions, file::AudioFile, probe::Probe};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::path::Path;
 
@@ -14,20 +9,62 @@ use rodio::{Decoder, Source};
 use serde::Serialize;
 use std::fs::File;
 use std::io::BufReader;
+use std::time::Duration;
 
-/// Extracted features. Floats energy/valence are in [0, 1]; bpm is in
-/// [60, 200] or 0 if detection failed.
+const ANALYSIS_VERSION: u32 = 2;
+const WINDOW: Duration = Duration::from_secs(10);
+const MIN_SIGNAL_RMS: f32 = 0.0001;
+const MAX_WINDOW_FRAMES: usize = 1_920_000; // 10 seconds at 192 kHz.
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct AudioFeatures {
-    /// RMS energy, normalised to [0, 1].
+    /// Pooled RMS energy over all channels in the decoded windows, normalized to [0, 1].
     pub energy: f32,
-    /// Spectral centroid divided by Nyquist. Bright material → higher.
+    /// Legacy name for spectral brightness (centroid / Nyquist), not emotional pleasure.
     pub valence: f32,
     /// Detected beats-per-minute in [60, 200], or 0 when detection is
     /// inconclusive (silence, no discernible periodic onsets, etc).
     pub bpm: u32,
     /// Duration of the source in milliseconds (from the file header).
     pub duration_ms: u64,
+    pub analysis_version: u32,
+    pub acoustics: AcousticAnalysis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleCoverage {
+    Missing,
+    Single,
+    Partial,
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AcousticSegment {
+    pub rms: f32,
+    /// Relative to the loudest sampled section; absent without a comparison.
+    pub relative_energy: Option<f32>,
+    pub bpm: Option<u32>,
+    pub rhythm_strength: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AcousticSegments {
+    pub intro: Option<AcousticSegment>,
+    pub middle: Option<AcousticSegment>,
+    pub tail: Option<AcousticSegment>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AcousticAnalysis {
+    pub coverage: SampleCoverage,
+    pub segments: AcousticSegments,
+    /// 1 - quietest/loudest RMS across comparable windows.
+    pub dynamic_range: Option<f32>,
+    /// Strongest measured periodic rhythm among the available windows.
+    pub rhythm_bpm: Option<u32>,
+    pub rhythm_strength: Option<f32>,
 }
 
 /// Compute RMS of the buffer, clamped to [0, 1].
@@ -57,9 +94,7 @@ pub fn compute_spectral_centroid(samples: &[f32], sample_rate: u32) -> f32 {
     // Hann window
     let mut buf: Vec<Complex<f32>> = (0..take)
         .map(|i| {
-            let w = 0.5
-                - 0.5
-                    * (2.0 * std::f32::consts::PI * i as f32 / (take as f32 - 1.0)).cos();
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (take as f32 - 1.0)).cos();
             Complex::new(samples[i] * w, 0.0)
         })
         .collect();
@@ -92,49 +127,56 @@ pub fn compute_spectral_centroid(samples: &[f32], sample_rate: u32) -> f32 {
 /// Returns detected BPM in [60, 200], or 0 when the signal is silent
 /// or has no periodic onset structure worth reporting. Sprint 12.
 pub fn compute_bpm(samples: &[f32], sample_rate: u32) -> u32 {
+    compute_rhythm(samples, sample_rate).map_or(0, |(bpm, _)| bpm)
+}
+
+fn compute_rhythm(samples: &[f32], sample_rate: u32) -> Option<(u32, f32)> {
     const FRAME: usize = 1024;
     const HOP: usize = 512;
-    if samples.len() < FRAME * 4 || sample_rate == 0 {
-        return 0;
+    if samples.len() < (sample_rate as usize).saturating_mul(3).max(FRAME * 4) || sample_rate == 0 {
+        return None;
     }
     let frame_rate = sample_rate as f32 / HOP as f32; // frames per second
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(FRAME);
+    let window: Vec<f32> = (0..FRAME)
+        .map(|k| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * k as f32 / (FRAME as f32 - 1.0)).cos())
+        .collect();
+    let mut buf = vec![Complex::new(0.0, 0.0); FRAME];
+    let mut scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
 
     // 1) Spectral flux per hop.
     let mut prev_mag = vec![0.0f32; FRAME / 2];
     let mut flux: Vec<f32> = Vec::with_capacity(samples.len() / HOP);
-    let mut i = 0;
-    while i + FRAME <= samples.len() {
-        let mut buf: Vec<Complex<f32>> = (0..FRAME)
-            .map(|k| {
-                let w = 0.5
-                    - 0.5 * (2.0 * std::f32::consts::PI * k as f32 / (FRAME as f32 - 1.0)).cos();
-                Complex::new(samples[i + k] * w, 0.0)
-            })
-            .collect();
-        fft.process(&mut buf);
-        let half = FRAME / 2;
+    let mut peak_flux_ratio = 0.0f32;
+    for (i, samples) in samples.windows(FRAME).step_by(HOP).enumerate() {
+        for (k, bin) in buf.iter_mut().enumerate() {
+            *bin = Complex::new(samples[k] * window[k], 0.0);
+        }
+        fft.process_with_scratch(&mut buf, &mut scratch);
         let mut sum_positive = 0.0f32;
-        for k in 0..half {
+        let mut total_mag = 0.0f32;
+        for k in 0..FRAME / 2 {
             let mag = buf[k].norm();
-            let diff = mag - prev_mag[k];
-            if diff > 0.0 {
-                sum_positive += diff;
-            }
+            sum_positive += (mag - prev_mag[k]).max(0.0);
+            total_mag += mag;
             prev_mag[k] = mag;
         }
-        flux.push(sum_positive);
-        i += HOP;
+        if i > 0 {
+            flux.push(sum_positive);
+            if total_mag > 0.0 {
+                peak_flux_ratio = peak_flux_ratio.max(sum_positive / total_mag);
+            }
+        }
     }
-    if flux.len() < 32 {
-        return 0;
+    if flux.len() < 32 || peak_flux_ratio < 0.035 {
+        return None;
     }
 
     // 2) Normalize by mean, half-wave rectify to isolate onsets.
     let mean_flux = flux.iter().sum::<f32>() / flux.len() as f32;
     if mean_flux == 0.0 {
-        return 0;
+        return None;
     }
     let onset: Vec<f32> = flux
         .iter()
@@ -142,13 +184,17 @@ pub fn compute_bpm(samples: &[f32], sample_rate: u32) -> u32 {
         .collect();
 
     // 3) Autocorrelation over the plausible tempo range [60, 200] BPM.
-    let min_lag = (frame_rate * 60.0 / 200.0).floor() as usize;
+    let min_lag = ((frame_rate * 60.0 / 200.0).floor() as usize).max(1);
     let max_lag = (frame_rate * 60.0 / 60.0).ceil() as usize;
     let max_lag = max_lag.min(onset.len() / 2);
     if max_lag <= min_lag {
-        return 0;
+        return None;
     }
 
+    let onset_energy = onset.iter().map(|x| x * x).sum::<f32>();
+    if onset_energy <= 0.0 {
+        return None;
+    }
     let mut best_lag = min_lag;
     let mut best_score = 0.0f32;
     for lag in min_lag..=max_lag {
@@ -161,55 +207,198 @@ pub fn compute_bpm(samples: &[f32], sample_rate: u32) -> u32 {
             best_lag = lag;
         }
     }
-    if best_score <= 0.0 {
-        return 0;
+    let strength = (best_score / onset_energy).clamp(0.0, 1.0);
+    if strength < 0.25 {
+        return None;
     }
 
     let bpm = 60.0 * frame_rate / best_lag as f32;
-    bpm.round().clamp(60.0, 200.0) as u32
+    Some((bpm.round().clamp(60.0, 200.0) as u32, strength))
 }
 
-/// Load a track and extract features. Reads at most `max_secs` of audio,
-/// downmixed to mono. Returns an error if the file can't be opened or
-/// decoded.
+fn header_duration(path: &Path) -> Option<Duration> {
+    // Rodio 0.19's Symphonia adapter can misconvert fractional durations.
+    // Use the scanner's metadata backend for seek positions, without reading tags.
+    Probe::open(path)
+        .ok()?
+        .guess_file_type()
+        .ok()?
+        .options(ParseOptions::new().read_tags(false))
+        .read()
+        .ok()
+        .map(|file| file.properties().duration())
+        .filter(|duration| !duration.is_zero())
+}
+
+fn read_window(
+    decoder: &mut Decoder<BufReader<File>>,
+    frames: usize,
+    channels: usize,
+) -> (Vec<f32>, u64) {
+    let mut samples = decoder.take(frames * channels);
+    let mut reference = Vec::with_capacity(frames);
+    let (reference_channel, mut sum_sq) = if channels > 1 {
+        // Compare a bounded PCM prefix, then keep one fixed signed channel
+        // for the whole window. This avoids phase cancellation and switching artifacts.
+        let probe_frames = frames.min(MAX_WINDOW_FRAMES / channels);
+        let probe: Vec<_> = samples.by_ref().take(probe_frames * channels).collect();
+        let mut channel_energy = [0u64; 64];
+        for frame in probe.chunks_exact(channels) {
+            for (energy, &sample) in channel_energy.iter_mut().zip(frame) {
+                *energy += i32::from(sample).pow(2) as u64;
+            }
+        }
+        let channel = (0..channels).max_by_key(|&ch| channel_energy[ch]).unwrap();
+        reference.extend(
+            probe
+                .chunks_exact(channels)
+                .map(|frame| f32::from(frame[channel]) / f32::from(i16::MAX)),
+        );
+        (channel, channel_energy.iter().sum())
+    } else {
+        (0, 0)
+    };
+
+    'frames: loop {
+        let mut frame_energy = 0;
+        let mut signed_sample = 0;
+        for channel in 0..channels {
+            let Some(sample) = samples.next() else {
+                break 'frames;
+            };
+            frame_energy += i32::from(sample).pow(2) as u64;
+            if channel == reference_channel {
+                signed_sample = sample;
+            }
+        }
+        sum_sq += frame_energy;
+        reference.push(f32::from(signed_sample) / f32::from(i16::MAX));
+    }
+    (reference, sum_sq)
+}
+
+fn pcm_rms(sum_sq: u64, sample_count: usize) -> f32 {
+    ((sum_sq as f64 / sample_count.max(1) as f64).sqrt() / f64::from(i16::MAX)).min(1.0) as f32
+}
+
+/// Analyze up to 10 seconds at each of three non-overlapping positions.
 pub fn extract(path: &Path) -> Result<AudioFeatures, AudioFeaturesError> {
-    let max_secs: u32 = 30;
     let file = File::open(path)?;
     let reader = BufReader::new(file);
-    let decoder =
+    let mut decoder =
         Decoder::new(reader).map_err(|e| AudioFeaturesError::Decode(e.to_string()))?;
 
     let sample_rate = decoder.sample_rate();
-    let channels = decoder.channels().max(1) as usize;
-    let total_duration = decoder.total_duration();
-
-    // Take at most max_secs of samples, downmixed to mono.
-    let max_samples = (sample_rate as usize) * (max_secs as usize) * channels;
-    let raw: Vec<f32> = decoder
-        .take(max_samples)
-        .map(|s| s as f32 / i16::MAX as f32)
-        .collect();
-
-    let mono: Vec<f32> = if channels <= 1 {
-        raw
-    } else {
-        raw.chunks(channels)
-            .map(|frame| frame.iter().copied().sum::<f32>() / channels as f32)
-            .collect()
+    let channels = decoder.channels() as usize;
+    if sample_rate == 0 || !(1..=64).contains(&channels) {
+        return Err(AudioFeaturesError::Decode(
+            "unsupported sample format".into(),
+        ));
+    }
+    let duration = header_duration(path);
+    let windows = match duration.filter(|total| *total >= Duration::from_secs(6)) {
+        Some(total) => {
+            let width = WINDOW.min(total / 3);
+            [
+                Some((Duration::ZERO, width)),
+                Some(((total - width) / 2, width)),
+                Some((total - width, width)),
+            ]
+        }
+        None => [
+            Some((Duration::ZERO, duration.unwrap_or(WINDOW).min(WINDOW))),
+            None,
+            None,
+        ],
     };
 
-    let energy = compute_rms(&mono);
-    let valence = compute_spectral_centroid(&mono, sample_rate);
-    let bpm = compute_bpm(&mono, sample_rate);
-    let duration_ms = total_duration
-        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0);
+    let mut segments = [None; 3];
+    let mut total_samples = 0usize;
+    let mut total_energy = 0u64;
+    let mut brightness = 0.0;
+    let mut rhythm = None::<(u32, f32)>;
+    for (index, window) in windows.into_iter().enumerate() {
+        let Some((start, width)) = window else {
+            continue;
+        };
+        if !start.is_zero() && decoder.try_seek(start).is_err() {
+            continue;
+        }
+        // A sample-count ceiling also bounds memory for unusual sample rates.
+        let frames =
+            ((width.as_secs_f64() * sample_rate as f64) as usize).clamp(1, MAX_WINDOW_FRAMES);
+        let (reference, sum_sq) = read_window(&mut decoder, frames, channels);
+        if reference.is_empty() && index == 0 {
+            return Err(AudioFeaturesError::Decode("no audio frames".into()));
+        }
+        if index != 0 && reference.len() < frames / 2 {
+            continue;
+        }
+        let sample_count = reference.len() * channels;
+        let rms = pcm_rms(sum_sq, sample_count);
+        if index == 0 {
+            brightness = compute_spectral_centroid(&reference, sample_rate);
+        }
+        let segment_rhythm = (rms >= MIN_SIGNAL_RMS)
+            .then(|| compute_rhythm(&reference, sample_rate))
+            .flatten();
+        if let Some((bpm, strength)) = segment_rhythm {
+            if rhythm.map_or(true, |(_, best)| strength > best) {
+                rhythm = Some((bpm, strength));
+            }
+        }
+        segments[index] = Some(AcousticSegment {
+            rms,
+            relative_energy: None,
+            bpm: segment_rhythm.map(|(bpm, _)| bpm),
+            rhythm_strength: segment_rhythm.map(|(_, strength)| strength),
+        });
+        total_samples += sample_count;
+        total_energy += sum_sq;
+    }
+
+    let count = segments.iter().flatten().count();
+    let max_rms = segments.iter().flatten().map(|s| s.rms).fold(0.0, f32::max);
+    let coverage = if max_rms < MIN_SIGNAL_RMS {
+        SampleCoverage::Missing
+    } else {
+        match count {
+            1 => SampleCoverage::Single,
+            2 => SampleCoverage::Partial,
+            _ => SampleCoverage::Full,
+        }
+    };
+    let dynamic_range = if count >= 2 && coverage != SampleCoverage::Missing {
+        let min_relative = segments.iter_mut().flatten().fold(1.0f32, |min, segment| {
+            let relative = segment.rms / max_rms;
+            segment.relative_energy = Some(relative);
+            min.min(relative)
+        });
+        Some(1.0 - min_relative)
+    } else {
+        None
+    };
+    let [intro, middle, tail] = segments;
 
     Ok(AudioFeatures {
-        energy,
-        valence,
-        bpm,
-        duration_ms,
+        energy: pcm_rms(total_energy, total_samples),
+        valence: brightness,
+        bpm: rhythm.map_or(0, |(bpm, _)| bpm),
+        duration_ms: duration
+            .or_else(|| decoder.total_duration())
+            .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64),
+        analysis_version: ANALYSIS_VERSION,
+        acoustics: AcousticAnalysis {
+            coverage,
+            segments: AcousticSegments {
+                intro,
+                middle,
+                tail,
+            },
+            dynamic_range,
+            rhythm_bpm: rhythm.map(|(bpm, _)| bpm),
+            rhythm_strength: rhythm.map(|(_, strength)| strength),
+        },
     })
 }
 
@@ -286,7 +475,12 @@ mod tests {
             .collect();
         let cl = compute_spectral_centroid(&low, sr);
         let ch = compute_spectral_centroid(&high, sr);
-        assert!(ch > cl, "high sine ({}) should exceed low sine ({})", ch, cl);
+        assert!(
+            ch > cl,
+            "high sine ({}) should exceed low sine ({})",
+            ch,
+            cl
+        );
     }
 
     #[test]

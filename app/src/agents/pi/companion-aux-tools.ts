@@ -26,7 +26,7 @@ import type { ToolContext } from "./toolContext";
 type GetRecentPlaysParams = { n?: number };
 
 /**
- * Read the last N dialogue turns and return their song_id + emotion snapshot.
+ * Read the last N played turns and return their song_id + emotion snapshot.
  * LLM uses this to avoid repetition or to sense the emotional arc.
  * n: 1–20, default 5.
  */
@@ -35,7 +35,7 @@ export function makeGetRecentPlaysTool(ctx: ToolContext): AgentTool<GetRecentPla
     name: "get_recent_plays",
     label: "最近播放记录",
     description:
-      "读取最近 N 条对话回合里播放的歌曲 id 和当时的情绪 PAD。" +
+      "读取最近 N 次已启动播放的歌曲 id 和当时的情绪 PAD。" +
       "用来判断「是否刚才那类歌又来一首」或「避免重复」。n 默认 5，最大 20。",
     parameters: {
       type: "object",

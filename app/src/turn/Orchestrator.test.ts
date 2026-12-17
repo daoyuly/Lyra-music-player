@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Orchestrator } from "./Orchestrator";
+import { mockRankedLibrary } from "./mockRankedLibrary";
 import type { CurrentEmotion, LibraryTrack, DialogueTurn, SoulState } from "../types";
+import { PLAYBACK_COOLDOWN_MS, playbackIdentity, type PlaybackEvent } from "./playbackHistory";
+import type { RankedCandidate } from "./recommendationPolicy";
 import * as memoryContext from "../memory/context";
 import { EMPTY_MEMORY } from "../memory/parser";
 import * as sharedMemoryRepo from "../db/repo/sharedMemoryRepo";
@@ -41,7 +44,8 @@ function makeDeps(overrides: Partial<any> = {}) {
     })),
   };
   const track: LibraryTrack = { id: "t1", path: "/x.mp3", origin: "local", added_at: 0, title: "T1" };
-  const library = { prefilter: vi.fn(async () => [track]) };
+  const mocked = overrides.library ?? { prefilter: vi.fn(async () => [track]) };
+  const library = mocked.rankCandidates ? mocked : mockRankedLibrary(mocked.prefilter);
   const soul: SoulState = {
     agent_id: "lyra_001",
     created_at: "2026-07-06",
@@ -68,16 +72,17 @@ function makeDeps(overrides: Partial<any> = {}) {
   const soulStore = { load: vi.fn(async () => soul), apply: vi.fn(async () => {}) };
   const turnRepo = { insertTurn: vi.fn(async () => {}) };
   const audio = { playFile: vi.fn(async () => {}), stop: vi.fn(async () => {}) };
+  let turnNumber = 0;
   return {
     emotion,
     companion,
-    library,
     soulStore,
     turnRepo,
     audio,
     clock: () => 1730_000_000_000,
-    idGen: () => "turn-1",
+    idGen: () => `turn-${++turnNumber}`,
     ...overrides,
+    library,
   };
 }
 
@@ -116,7 +121,7 @@ describe("Orchestrator.onUserInput happy path", () => {
     await orc.onUserInput("最近有点累");
     expect(deps.turnRepo.insertTurn).toHaveBeenCalledOnce();
     const turn = (deps.turnRepo.insertTurn.mock.calls[0] as unknown[])[0] as DialogueTurn;
-    expect(turn.id).toBe("turn-1");
+    expect(turn.id).toMatch(/^turn-\d+$/);
     expect(turn.timestamp).toBe(1730_000_000_000);
     expect(turn.user_utterance).toEqual({ modality: "text", content: "最近有点累" });
     expect(turn.agent_response.song_id).toBe("t1");
@@ -151,7 +156,153 @@ describe("Orchestrator.onUserInput happy path", () => {
   });
 });
 
+describe("Orchestrator recommendation policy", () => {
+  const song = (id: string, extra: Partial<LibraryTrack> = {}): LibraryTrack => ({
+    id, path: `/${id}.mp3`, origin: "local", added_at: 0, ...extra,
+  });
+  const exact = song("exact", { title: "Rain", artist: "Clouds", duration_ms: 180_000 });
+  const copy = song("copy", { title: "Ｒａｉｎ", artist: "clouds", duration_ms: 181_500 });
+  const near = song("near");
+  const unrelated = song("unrelated");
+  const ranked: RankedCandidate[] = [
+    { track: unrelated, scene: "conflict", score: 1 },
+    { track: near, scene: "nearby", score: 0.8, evidence: "相近场景" },
+    { track: copy, scene: "exact", score: 0.5 },
+  ];
+  const chooseFirst = async (input: { candidates: LibraryTrack[] }) => ({
+    song_id: input.candidates[0].id, rationale: "test", target_profile: "test", needed_shift: "陪着",
+  });
+  const now = 60_000_000;
+
+  it("uses persisted playback to exclude a renamed copy on restart and passes scene evidence to Companion", async () => {
+    const stored = new Map<string, PlaybackEvent>();
+    const playbackHistoryRepo = {
+      record: async (event: PlaybackEvent) => { stored.set(event.turnId, event); },
+      listSince: async (since: number) => [...stored.values()].filter((e) => e.startedAt > since),
+    };
+    const first = makeDeps({
+      clock: () => now,
+      library: { rankCandidates: vi.fn(async () => [{ track: exact, scene: "exact", score: 1 }]) },
+      companion: { choose: chooseFirst },
+      playbackHistoryRepo,
+    });
+    await new Orchestrator(first as any).onUserInput("一直放适合雨天的歌");
+    const choose = vi.fn(chooseFirst);
+    const fresh = makeDeps({
+      clock: () => now + 1000, idGen: () => "restart",
+      library: { rankCandidates: vi.fn(async () => ranked) },
+      companion: { choose }, playbackHistoryRepo,
+    });
+    await new Orchestrator(fresh as any).onUserInput("一直放适合雨天的歌");
+    expect(fresh.audio.playFile).toHaveBeenLastCalledWith("/near.mp3", null);
+    expect(choose).toHaveBeenCalledWith(expect.objectContaining({
+      candidates: [near], candidateEvidence: new Map([["near", "相近场景"]]),
+    }));
+  });
+
+  it("rechecks the clock after prefetch so an expired exact match wins over a fresh adjacent one", async () => {
+    let wallClock = now;
+    const history = [{
+      turnId: "old", startedAt: now - PLAYBACK_COOLDOWN_MS + 1000,
+      identity: playbackIdentity(exact),
+    }];
+    const starter = song("starter");
+    const rankCandidates = vi.fn(async (...args: unknown[]): Promise<RankedCandidate[]> =>
+      args[5] === "intent-emotion" ? ranked : [{ track: starter, scene: "exact", score: 1 }],
+    );
+    const deps = makeDeps({
+      clock: () => wallClock, library: { rankCandidates }, companion: { choose: chooseFirst },
+      playbackHistoryRepo: { record: async () => {}, listSince: async () => history },
+    });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("一直听雨天音乐");
+    expect(rankCandidates).toHaveBeenCalledTimes(2);
+    wallClock += 1000; // the original recording is now exactly one hour old
+    await orc.onSongComplete();
+    expect(rankCandidates).toHaveBeenCalledTimes(2); // uses the prefetched ranking, not a prefetched pick
+    expect(deps.audio.playFile).toHaveBeenLastCalledWith("/copy.mp3", 181_500);
+  });
+
+  it("does not consume the next recommendation for a stale native completion id", async () => {
+    const playFile = vi.fn(async () => 101);
+    const deps = makeDeps({ audio: { playFile, stop: vi.fn(async () => {}) } });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("start");
+    await orc.onSongComplete(100);
+    expect(playFile).toHaveBeenCalledOnce();
+    await orc.onSongComplete(101);
+    expect(playFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps successful continuation playable when dialogue writes fail", async () => {
+    let playbackId = 0;
+    const playFile = vi.fn(async () => ++playbackId);
+    const locked = (): Promise<void> => Promise.reject(new Error("locked"));
+    const deps = makeDeps({
+      audio: { playFile, stop: vi.fn(async () => {}) },
+      turnRepo: {
+        insertTurn: vi.fn(locked).mockResolvedValueOnce(undefined),
+        updateTurn: vi.fn(locked),
+      },
+    });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("start");
+    await orc.onSongComplete(1);
+    expect(orc.getState().kind).toBe("playing");
+    await orc.onSongComplete(2);
+    expect(playFile).toHaveBeenCalledTimes(3);
+    expect(orc.getState().kind).toBe("playing");
+  });
+
+  it("rejects a model's out-of-pool replay but honors an explicit replay command", async () => {
+    const choose = vi.fn(chooseFirst).mockImplementationOnce(chooseFirst).mockResolvedValueOnce({
+      song_id: exact.id, rationale: "try repeating", target_profile: "test", needed_shift: "陪着",
+      verbal_intent: "repeat",
+    } as Awaited<ReturnType<typeof chooseFirst>>);
+    const rankCandidates = vi.fn(async (): Promise<RankedCandidate[]> => [
+      { track: exact, scene: "exact", score: 1 },
+      { track: near, scene: "nearby", score: 0.5 },
+    ]);
+    const deps = makeDeps({ companion: { choose }, library: { rankCandidates } });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("一直放雨天的歌");
+    await orc.onUserInput("换一个");
+    expect(deps.audio.playFile).toHaveBeenLastCalledWith("/near.mp3", null);
+    await orc.onUserInput("请再来一遍刚才那首");
+    expect(deps.audio.playFile).toHaveBeenLastCalledWith("/near.mp3", null);
+    expect(choose).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("Orchestrator.onUserInput error paths", () => {
+  it("does not save a playback start when the audio backend rejects", async () => {
+    const record = vi.fn(async () => {});
+    const deps = makeDeps({
+      playbackHistoryRepo: { record, listSince: async () => [] },
+      audio: { playFile: vi.fn(async () => { throw new Error("file missing"); }) },
+    });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("start");
+    expect(orc.getState().kind).toBe("error");
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it("only logs the successful audio start, at its observed start time", async () => {
+    let now = 100;
+    const record = vi.fn(async () => {});
+    const deps = makeDeps({
+      clock: () => now,
+      playbackHistoryRepo: { record, listSince: async () => [] },
+      audio: { playFile: vi.fn(async () => { now = 200; }) },
+    });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("start");
+    expect(record).toHaveBeenCalledOnce();
+    expect(record).toHaveBeenCalledWith(
+      expect.objectContaining({ startedAt: 200, identity: expect.objectContaining({ trackId: "t1" }) }),
+    );
+  });
+
   it("emits error when library is empty", async () => {
     const deps = makeDeps({ library: { prefilter: vi.fn(async () => []) } });
     const orc = new Orchestrator(deps as any);
@@ -439,14 +590,8 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
     // Turn timestamp = 1730_000_000_000; clock for autoAdvance = timestamp + 10 min
     const turnTs = 1730_000_000_000;
     const advanceTs = turnTs + 10 * 60_000; // 10 min later → within horizon 30
-    let callCount = 0;
-    const clockFn = () => {
-      callCount++;
-      // applyParsedIntent + runTurnWithEmotion both call clock before the turn
-      // is inserted — keep those on turnTs; subsequent calls (onSongComplete)
-      // advance into the prediction window.
-      return callCount <= 2 ? turnTs : advanceTs;
-    };
+    let now = turnTs;
+    const clockFn = () => now;
 
     const emotionWithPrediction: CurrentEmotion = {
       pad: { p: 0.1, a: 0.2, d: 0.0 },
@@ -465,6 +610,7 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
 
     await orc.onUserInput("我准备去睡觉了");
     // Now trigger auto-advance (song complete)
+    now = advanceTs;
     await orc.onSongComplete();
 
     // The second insertTurn call (auto-advance turn) should use predicted_pad
@@ -478,8 +624,8 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
   it("falls back to endedEmotion.pad when elapsed_min < 3", async () => {
     const turnTs = 1730_000_000_000;
     const advanceTs = turnTs + 1 * 60_000; // only 1 min — below window
-    let callCount = 0;
-    const clockFn = () => (callCount++ < 2 ? turnTs : advanceTs);
+    let now = turnTs;
+    const clockFn = () => now;
 
     const emotionWithPrediction: CurrentEmotion = {
       pad: { p: 0.1, a: 0.2, d: 0.0 },
@@ -497,6 +643,7 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
     const orc = new Orchestrator(deps as any);
 
     await orc.onUserInput("准备睡觉");
+    now = advanceTs;
     await orc.onSongComplete();
 
     const autoTurn = (deps.turnRepo.insertTurn.mock.calls[1] as unknown[])[0] as DialogueTurn;
@@ -606,7 +753,8 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
     expect(deps.audio.playFile).toHaveBeenLastCalledWith("/c.mp3", null);
   });
 
-  it("walks a wide intent-emotion ranking and does not repeat within 24 songs", async () => {
+  it("plays 30 different recordings in an hour when the catalog has enough tracks", async () => {
+    let now = 60_000_000;
     const tracks: LibraryTrack[] = Array.from({ length: 30 }, (_, i) => ({
       id: `t${i}`,
       path: `/${i}.mp3`,
@@ -622,6 +770,7 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
       needed_shift: "接住" as const,
     }));
     const deps = makeDeps({
+      clock: () => now,
       library: { prefilter },
       companion: { choose },
     });
@@ -631,20 +780,21 @@ describe("Orchestrator T8: emotion prediction channel (auto-advance)", () => {
     expect(deps.audio.playFile).toHaveBeenLastCalledWith("/0.mp3", null);
 
     const advanced: string[] = [];
-    for (let n = 0; n < 24; n++) {
+    for (let n = 0; n < 29; n++) {
+      now += 2 * 60_000;
       await orc.onSongComplete();
       const path = (deps.audio.playFile as any).mock.calls.at(-1)[0] as string;
       advanced.push(path);
     }
 
-    expect(new Set(advanced).size).toBe(24);
+    expect(new Set(advanced).size).toBe(29);
     expect(advanced[0]).toBe("/1.mp3");
-    expect(advanced[23]).toBe("/24.mp3");
+    expect(advanced[28]).toBe("/29.mp3");
     expect(advanced).not.toContain("/0.mp3");
     expect(choose).toHaveBeenCalledOnce();
 
     const autoCall = prefilter.mock.calls[1] as unknown[];
-    expect(autoCall[2]).toBeGreaterThanOrEqual(24);
+    expect(autoCall[2]).toBeGreaterThanOrEqual(30);
     expect(autoCall[5]).toBe("intent-emotion");
   });
 

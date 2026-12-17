@@ -5,9 +5,10 @@ import {
   insertTrack,
   listAll,
 } from "../db/repo/libraryRepo";
-import { upsert as upsertFeatures } from "../db/repo/libraryFeaturesRepo";
-import { extractFeatures } from "./extractFeatures";
+import { extractFeaturesForTracks } from "./extractFeatures";
 import type { LibraryTrack } from "../types";
+
+export { extractFeaturesForTracks } from "./extractFeatures";
 
 export type ScannedTrack = {
   path: string;
@@ -29,34 +30,6 @@ function hashCode(s: string): number {
 
 function trackId(path: string, at: number): string {
   return `track-${at}-${Math.abs(hashCode(path))}`;
-}
-
-/** Sprint 9: run audio_extract_features against each newly-imported track and
- *  persist the result. Sequential (concurrency 1) so a large library doesn't
- *  fan out N decoders at once. Failures are per-track: one bad decode never
- *  blocks the rest. Returns the number of tracks that got features. */
-export async function extractFeaturesForTracks(
-  tracks: LibraryTrack[],
-): Promise<number> {
-  let extracted = 0;
-  for (const t of tracks) {
-    const f = await extractFeatures(t.path);
-    if (!f) continue;
-    try {
-      await upsertFeatures({
-        track_id: t.id,
-        // Sprint 12: 0 means "detection inconclusive" — treat as unavailable
-        // downstream rather than pretending 0 BPM is meaningful.
-        bpm: f.bpm > 0 ? f.bpm : null,
-        energy: f.energy,
-        valence: f.valence,
-      });
-      extracted++;
-    } catch {
-      // best-effort; move on
-    }
-  }
-  return extracted;
 }
 
 /** Sprint 10: run lyrics embedding pass. Sequential (concurrency 1) mirrors
@@ -147,16 +120,15 @@ export async function importLibrary(
     }
   }
 
-  // Sprint 9 + 10 + DJ: feature extraction + lyrics embedding + track profiles.
-  // Fire-and-forget so the "Imported N tracks" toast lands immediately.
+  // Local acoustic evidence must be persisted before the optional DJ pass.
   if (newTracks.length > 0) {
-    const pf = extractFeaturesForTracks(newTracks);
+    const pd = extractFeaturesForTracks(newTracks).then(async () => {
+      const { annotateProfilesForTracks } = await import("./annotateProfiles");
+      return annotateProfilesForTracks(newTracks);
+    });
     const pl = extractLyricsForTracks(newTracks);
-    const { annotateProfilesForTracks } = await import("./annotateProfiles");
-    const pd = annotateProfilesForTracks(newTracks);
-    if (opts.awaitFeatures) await Promise.all([pf, pl, pd]);
+    if (opts.awaitFeatures) await Promise.all([pd, pl]);
     else {
-      void pf.catch(() => {});
       void pl.catch(() => {});
       void pd.catch(() => {});
     }
