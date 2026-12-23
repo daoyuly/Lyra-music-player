@@ -12,11 +12,23 @@ function documentFor(id: SurfaceId, components: LyraComponent[]): A2uiMessage[] 
   ];
 }
 
+/** Every award surface gets a background Viz layer driven by /viz bindings. */
+function documentWithViz(id: SurfaceId, components: LyraComponent[]): A2uiMessage[] {
+  const hasViz = components.some((c) => c.id === "viz");
+  const next = components.map((c) => {
+    if (c.id !== "root" || !c.children) return c;
+    const rest = c.children.filter((child) => child !== "viz");
+    return { ...c, children: ["viz", ...rest] };
+  });
+  if (!hasViz) next.unshift({ id: "viz", component: "Viz" });
+  return documentFor(id, next);
+}
+
 // Each document is one award method, composed only from the Lyra catalog.
 // The player state arrives later through path bindings, not as baked copy.
 export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   // The room as it already is: band, song, note, input, with the song fading.
-  room: documentFor("room", [
+  room: documentWithViz("room", [
     {
       id: "root",
       component: "Column",
@@ -41,7 +53,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // grug / CapWords: one sentence is the whole interface.
-  "one-line": documentFor("one-line", [
+  "one-line": documentWithViz("one-line", [
     {
       id: "root",
       component: "Column",
@@ -58,7 +70,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // Primary: the interface steps aside. The sentence sits in the open, the input waits at the edge.
-  aside: documentFor("aside", [
+  aside: documentWithViz("aside", [
     {
       id: "root",
       component: "Column",
@@ -75,7 +87,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // Tide Guide: the trace is a chart you can read, and the color already follows the room.
-  chart: documentFor("chart", [
+  chart: documentWithViz("chart", [
     {
       id: "root",
       component: "Column",
@@ -94,7 +106,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // Material expressive: the thing you can do — speak — is the largest object.
-  speak: documentFor("speak", [
+  speak: documentWithViz("speak", [
     {
       id: "root",
       component: "Column",
@@ -111,7 +123,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // The shuttle: say why the room changed before you name the song.
-  because: documentFor("because", [
+  because: documentWithViz("because", [
     {
       id: "root",
       component: "Column",
@@ -129,7 +141,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // U+tv: light and transparency sit on top of the picture.
-  glass: documentFor("glass", [
+  glass: documentWithViz("glass", [
     {
       id: "root",
       component: "Column",
@@ -158,7 +170,7 @@ export const SURFACES: Record<SurfaceId, A2uiMessage[]> = {
   ]),
 
   // iA Writer: the sentence is the page. The song is only a running head.
-  page: documentFor("page", [
+  page: documentWithViz("page", [
     {
       id: "root",
       component: "Column",

@@ -18,7 +18,11 @@ describe("A2UI surfaces", () => {
       const ids = components.map((component) => component.id);
       expect(new Set(ids).size).toBe(ids.length);
       expect(ids).toContain("root");
+      expect(ids).toContain("viz");
       expect(components.some((component) => component.component === "Input")).toBe(true);
+      expect(components.some((component) => component.component === "Viz")).toBe(true);
+      const root = components.find((component) => component.id === "root");
+      expect(root?.children?.[0]).toBe("viz");
       for (const component of components) {
         for (const childId of component.children ?? []) {
           expect(ids).toContain(childId);

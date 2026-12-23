@@ -3,7 +3,9 @@
 // Messages are a flat component list. Children are id references.
 // Text and placeholders bind into the live data model with { path }.
 
-export const CATALOG_ID = "https://lyra.local/catalogs/room/v1";
+import type { SceneSpec } from "../../viz/sceneSpec";
+
+export const CATALOG_ID = "https://lyra.local/catalogs/room/v2";
 
 export type SurfaceId =
   | "room"
@@ -44,9 +46,20 @@ export function isSurfaceId(value: string): value is SurfaceId {
 /** Literal string, or a binding into the surface data model. */
 export type BoundString = string | { path: string };
 
+export type VizStatus = "idle" | "loading" | "ready" | "fallback";
+
 export type LyraComponent = {
   id: string;
-  component: "Column" | "Spacer" | "Text" | "Song" | "Note" | "Band" | "Input" | "Glass";
+  component:
+    | "Column"
+    | "Spacer"
+    | "Text"
+    | "Song"
+    | "Note"
+    | "Band"
+    | "Input"
+    | "Glass"
+    | "Viz";
   children?: string[];
   text?: BoundString;
   placeholder?: BoundString;
@@ -83,6 +96,11 @@ export type LyraSurfaceModel = {
   whyLabel: string;
   chartLabel: string;
   noteColor?: string;
+  /** @deprecated Prefer vizSpec — full HTML remounts thrash WebGL. */
+  vizHtml?: string;
+  /** Scene parameters for the persistent Viz runtime. */
+  vizSpec?: SceneSpec;
+  vizStatus?: VizStatus;
 };
 
 export function resolveBound(value: BoundString | undefined, model: LyraSurfaceModel): string {

@@ -9,10 +9,19 @@ pub mod tray;
 pub mod tts;
 pub mod weekly;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_sql::{Migration, MigrationKind};
 use tray::{TrayController, TrayState};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub struct AppState {
     pub audio: Arc<audio::AudioPlayer>,
@@ -230,7 +239,7 @@ async fn http_fetch(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -369,7 +378,28 @@ pub fn run() {
             weekly::read_weekly_html,
             data_export::data_export,
             data_export::data_wipe,
-        ])
+        ]);
+
+    // WKWebView content process can be killed without a host .ips. Reload so
+    // the window does not stay blank; cap retries to avoid a crash loop.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        static LAST_MS: AtomicU64 = AtomicU64::new(0);
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let now = now_ms();
+        let last = LAST_MS.load(Ordering::SeqCst);
+        if now.saturating_sub(last) > 10_000 {
+            COUNT.store(0, Ordering::SeqCst);
+        }
+        LAST_MS.store(now, Ordering::SeqCst);
+        let n = COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        eprintln!("[lyra:webview] content process terminated · reload={n}");
+        if n <= 3 {
+            let _ = webview.reload();
+        }
+    });
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

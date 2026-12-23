@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { pausePlayback, resumePlayback } from "../audio/player";
 import { AmbientBackground } from "./AmbientBackground";
-import { BackgroundPhoto } from "./BackgroundPhoto";
-import { ShanShuiCanvas } from "./ShanShuiCanvas";
 import { InputBox } from "./InputBox";
 import { bindGlobalKeys } from "./keyboard";
 import { parseSlashCommand } from "./slashCommand";
@@ -17,6 +15,7 @@ import { formatShowScript } from "../show/rundown";
 import { SESSION_BG } from "./bgManifest";
 import { A2uiSurface } from "./a2ui/A2uiSurface";
 import { currentSurface, type SurfaceId } from "./a2ui/protocol";
+import { useSongViz } from "../viz/useSongViz";
 
 const ZERO_PAD: PAD = { p: 0, a: 0, d: 0 };
 
@@ -103,6 +102,9 @@ function LiveHomeView({
   const playingSongId = state.kind === "playing" ? state.song.id : null;
   const pendingSongId = state.kind === "proactive-pending" ? state.song.id : null;
   const showSongId = state.kind === "show-talk" ? state.song.id : null;
+  const liveSongId = playingSongId ?? pendingSongId ?? showSongId;
+  const lastVizSongIdRef = useRef<string | null>(null);
+  if (liveSongId) lastVizSongIdRef.current = liveSongId;
   useEffect(() => {
     if (pendingSongId !== null || showSongId !== null) {
       setSongInfoVisible(true);
@@ -190,6 +192,19 @@ function LiveHomeView({
       ? songDisplayArtist(state.song)
       : "";
 
+  const emotionLabels =
+    state.kind === "playing"
+      ? state.turn.current_emotion.labels
+      : undefined;
+
+  const songViz = useSongViz({
+    songId: liveSongId ?? lastVizSongIdRef.current,
+    title,
+    artist,
+    pad,
+    emotionLabels,
+  });
+
   const showScript =
     state.kind === "show-talk"
       ? formatShowScript(state.lines, state.guestName) + (state.note ? `\n${state.note}` : "")
@@ -226,8 +241,6 @@ function LiveHomeView({
   if (surface === "room" && isSparseIdle) {
     return (
       <AmbientBackground pad={pad}>
-        <BackgroundPhoto />
-        <ShanShuiCanvas pad={pad} playing={false} />
         <div
           style={{
             flex: 1,
@@ -261,16 +274,16 @@ function LiveHomeView({
     );
   }
 
+  // Background: local SceneSpec → main-document Canvas2D (no iframe / WebGL).
   return (
     <AmbientBackground pad={pad}>
-      <BackgroundPhoto />
-      <ShanShuiCanvas pad={pad} playing={state.kind === "playing"} />
       <A2uiSurface
         surfaceId={surface}
         samples={padSamples}
         songVisible={songInfoVisible}
         allowEmptySubmit={state.kind === "show-talk"}
         onSubmit={submit}
+        playing={state.kind === "playing"}
         model={{
           sentence,
           title,
@@ -280,6 +293,8 @@ function LiveHomeView({
           whyLabel: title ? "为什么是这首" : "",
           chartLabel: padSamples.length > 0 ? "这是这阵子的心情" : "",
           noteColor,
+          vizSpec: songViz.spec ?? undefined,
+          vizStatus: songViz.status,
         }}
       />
     </AmbientBackground>

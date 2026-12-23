@@ -29,6 +29,16 @@ vi.mock("../db/repo/turnRepo", () => ({
   updateTurn: vi.fn(() => Promise.resolve()),
 }));
 
+vi.mock("../db/repo/trackProfilesRepo", () => ({
+  getByTrackId: vi.fn(() => Promise.resolve(null)),
+}));
+
+vi.mock("../audio/player", () => ({
+  readSpectrum: vi.fn(async () => ({ low: 0, mid: 0, high: 0, pulse: 0 })),
+  pausePlayback: vi.fn(async () => {}),
+  resumePlayback: vi.fn(async () => {}),
+}));
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe("HomeView — cold boot (no orchestrator)", () => {

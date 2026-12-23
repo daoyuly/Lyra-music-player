@@ -4,6 +4,7 @@ import { EmotionLightBand } from "../EmotionLightBand";
 import { InputBox } from "../InputBox";
 import { SmallNote } from "../SmallNote";
 import { SongInfo } from "../SongInfo";
+import { VizHost } from "../../viz/VizHost";
 import {
   SURFACE_LABEL,
   resolveBound,
@@ -21,16 +22,22 @@ export type A2uiSurfaceProps = {
   songVisible: boolean;
   allowEmptySubmit: boolean;
   onSubmit: (text: string) => void;
+  /** When true, VizHost streams spectrum into the sandboxed scene. */
+  playing?: boolean;
 };
 
 type RenderEnv = Omit<A2uiSurfaceProps, "surfaceId"> & {
   byId: Map<string, LyraComponent>;
+  playing: boolean;
+  /** When true, Viz nodes in the tree are skipped (hosted at surface root). */
+  skipViz?: boolean;
 };
 
-export function A2uiSurface({ surfaceId, ...env }: A2uiSurfaceProps) {
+export function A2uiSurface({ surfaceId, playing = false, ...env }: A2uiSurfaceProps) {
   const components = componentsOf(surfaceId);
   const byId = new Map(components.map((component) => [component.id, component]));
   const root = byId.get("root");
+  const viz = byId.get("viz");
   return (
     <div
       data-testid="lyra-surface"
@@ -41,12 +48,23 @@ export function A2uiSurface({ surfaceId, ...env }: A2uiSurfaceProps) {
         minHeight: "100vh",
         position: "relative",
         zIndex: 2,
+        isolation: "isolate",
         ...(SESSION_BG?.contentPadding
           ? { ["--lyra-viewport-padding" as string]: SESSION_BG.contentPadding }
           : {}),
       }}
     >
-      {root ? renderNode(root, { ...env, byId }) : null}
+      {/* Viz is mounted once at surface root, never inside the flex Column,
+          so an opaque Three.js page cannot bury Song/Note/Input. */}
+      {viz ? (
+        <VizHost
+          spec={env.model.vizSpec}
+          html={env.model.vizHtml}
+          status={env.model.vizStatus}
+          playing={playing}
+        />
+      ) : null}
+      {root ? renderNode(root, { ...env, playing, byId, skipViz: true }) : null}
       <div
         data-testid="lyra-surface-label"
         style={{
@@ -58,6 +76,7 @@ export function A2uiSurface({ surfaceId, ...env }: A2uiSurfaceProps) {
           opacity: 0.38,
           pointerEvents: "none",
           color: "var(--lyra-color-song-info)",
+          zIndex: 2,
         }}
       >
         {SURFACE_LABEL[surfaceId]}
@@ -75,7 +94,15 @@ function renderNode(node: LyraComponent, env: RenderEnv): ReactNode {
   switch (node.component) {
     case "Column":
       return (
-        <div key={node.id} style={columnStyle(node)}>
+        <div
+          key={node.id}
+          style={{
+            ...columnStyle(node),
+            // Keep chrome above the decorative Viz layer.
+            position: "relative",
+            zIndex: 1,
+          }}
+        >
           {node.children?.map((id) => child(id))}
         </div>
       );
@@ -155,6 +182,17 @@ function renderNode(node: LyraComponent, env: RenderEnv): ReactNode {
             placeholder={resolveBound(node.placeholder, env.model) || undefined}
           />
         </div>
+      );
+    case "Viz":
+      if (env.skipViz) return null;
+      return (
+        <VizHost
+          key={node.id}
+          spec={env.model.vizSpec}
+          html={env.model.vizHtml}
+          status={env.model.vizStatus}
+          playing={env.playing}
+        />
       );
     default:
       return null;
