@@ -189,14 +189,15 @@ describe("shiftRanker", () => {
       expect(highScore).toBeGreaterThan(lowScore);
     });
 
-    it("uses valence from features for '接住' scoring", () => {
-      const track = makeTrack("neutral-valence", { bpm: 70 });
-      const warmValence = { track_id: "neutral-valence", bpm: 70, energy: 0.3, valence: 0.5 };
-      const coldValence = { track_id: "neutral-valence", bpm: 70, energy: 0.3, valence: 0.1 };
-
-      const warmScore = scoreTrackForShift(track, "接住", neutralPad, warmValence);
-      const coldScore = scoreTrackForShift(track, "接住", neutralPad, coldValence);
-      expect(warmScore).toBeGreaterThan(coldScore);
+    it("does not interpret legacy spectral brightness as emotional valence", () => {
+      const track = makeTrack("tone", { bpm: 70 });
+      const bright = { track_id: "tone", bpm: 70, energy: 0.3, valence: 0.9 };
+      const dark = { ...bright, valence: 0.1 };
+      for (const shift of ["点燃", "打断"] as const) {
+        expect(scoreTrackForShift(track, shift, lowPad, bright)).toBe(
+          scoreTrackForShift(track, shift, lowPad, dark),
+        );
+      }
     });
 
     it("'打断' with low-arousal PAD boosts high-energy tracks", () => {

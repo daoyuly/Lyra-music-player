@@ -8,6 +8,8 @@ import type { ModelProvider, ChatMessage, LibraryTrack } from "../types";
 import type { LibraryFeatures } from "../db/repo/libraryFeaturesRepo";
 import type { TrackProfile, TrackLanguage } from "../db/repo/trackProfilesRepo";
 import { parseLooseJson } from "../lib/parseLooseJson";
+import { AUDIO_ANALYSIS_VERSION } from "../library/extractFeatures";
+import { normalizeScenes, SCENE_KEYS } from "../library/sceneTaxonomy";
 import { routeProvider } from "./route";
 import { invoke } from "@tauri-apps/api/core";
 
@@ -20,7 +22,7 @@ export const DJ_SYSTEM_PROMPT = `你是一位资深音乐 DJ / 唱片收藏家�
   "language": "yue|cmn|en|ja|ko|instrumental|other",
   "genres": ["最多3个中文或英文风格标签"],
   "mood": ["最多3个情绪标签"],
-  "scenes": ["最多3个场景:深夜/雨天/驾驶/专注/运动/..."],
+  "scenes": ["最多3个场景:${SCENE_KEYS.join("/")}"],
   "era": "如 90s / 2000s / 当代,不确定则 null",
   "vocal": "male|female|group|instrumental|other",
   "energy_check": "low|mid|high",
@@ -29,7 +31,9 @@ export const DJ_SYSTEM_PROMPT = `你是一位资深音乐 DJ / 唱片收藏家�
 
 规则:
 - 粤语流行/广东歌 → language=yue; 国语/华语 → cmn; 纯音乐 → instrumental
-- 艺人是明确的粤语歌手(张国荣、陈奕迅、Beyond、杨千嬅、王菲粤语作品等)时优先 yue
+- 同一艺人可能用多种语言。优先看歌词和该曲的明确线索，不要只按艺人猜语种；证据不足用 other。
+- 场景有元数据或歌词线索才标注；没有足够线索时 scenes 为空。雨夜可同时标雨天和深夜，但二者不互为同义词。
+- 声学数值只描述节奏和能量；缺失不是零，单段不能代表全曲。不能据此断定歌词主题或情感愉悦。
 - one_liner 像资深 DJ 对客人说的一句,忌"温暖的""好听的"这类空话
 - 不要在 JSON 前后加任何文本`;
 
@@ -67,8 +71,10 @@ function buildUserBrief(input: DjAnnotateInput): string {
     `album: ${track.album ?? "(unknown)"}`,
   ];
   if (features) {
+    const audio = features.analysis_version === AUDIO_ANALYSIS_VERSION ? features.acoustics : null;
+    const rms = audio?.coverage === "missing" ? null : features.energy;
     lines.push(
-      `audio: bpm=${features.bpm ?? "?"} energy=${features.energy ?? "?"} valence=${features.valence ?? "?"}`,
+      `audio: bpm=${features.bpm ?? "?"} rms=${rms ?? "?"} coverage=${audio?.coverage ?? "unknown"} rhythm_strength=${audio?.rhythm_strength ?? "?"} dynamic_range=${audio?.dynamic_range ?? "?"}`,
     );
   }
   if (lyricsExcerpt && lyricsExcerpt.trim()) {
@@ -99,10 +105,15 @@ export class DjAgent {
     });
 
     let obj: Record<string, unknown> = {};
+    let annotated = false;
     try {
-      obj = parseLooseJson(res.content) as Record<string, unknown>;
+      const parsed = parseLooseJson(res.content);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+        annotated = LANGS.has(String(obj.language)) || Array.isArray(obj.scenes);
+      }
     } catch {
-      obj = {};
+      // Keep safe defaults for callers, but do not persist a failed annotation.
     }
 
     const language: TrackLanguage = LANGS.has(String(obj.language))
@@ -124,13 +135,14 @@ export class DjAgent {
       language,
       genres: asStringArray(obj.genres, 3),
       mood: asStringArray(obj.mood, 3),
-      scenes: asStringArray(obj.scenes, 3),
+      scenes: normalizeScenes(asStringArray(obj.scenes, 3)),
       era: typeof obj.era === "string" && obj.era.trim() ? obj.era.trim() : null,
       vocal,
       energy_check,
       one_liner,
       annotated_at: Date.now(),
-      model: DJ_MODEL_ID,
+      model: annotated ? DJ_MODEL_ID : "dj-unavailable",
+      feature_version: input.features?.acoustics ? (input.features.analysis_version ?? 0) : 0,
     };
   }
 }

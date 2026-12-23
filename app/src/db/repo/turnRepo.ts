@@ -44,6 +44,19 @@ export async function listRecentTurns(limit: number): Promise<DialogueTurn[]> {
   return rows.map(fromRow);
 }
 
+/** Context for get_recent_plays: only turns backed by a confirmed audio start. */
+export async function listRecentPlayedTurns(limit: number): Promise<DialogueTurn[]> {
+  const db = await getDb();
+  const rows = await db.select<DialogueTurnRow[]>(
+    `SELECT t.id, p.started_at AS timestamp, t.user_utterance_json, t.agent_response_json,
+            t.user_reaction_json, t.current_emotion_json, t.emotion_delta_json, t.turn_latency_ms
+     FROM playback_events p JOIN dialogue_turns t ON t.id = p.turn_id
+     ORDER BY p.started_at DESC, p.rowid DESC LIMIT ?`,
+    [limit],
+  );
+  return rows.map(fromRow);
+}
+
 export async function updateTurn(t: DialogueTurn): Promise<void> {
   const row = toRow(t);
   const db = await getDb();

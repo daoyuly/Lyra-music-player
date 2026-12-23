@@ -89,7 +89,10 @@ function LiveHomeView({
   };
 
   const handleReload = async () => {
-    await reloadLibrary((p) => setReloadStatus(reloadNoteText(p)));
+    await reloadLibrary((p) => {
+      if (p.kind === "clearing") orchestrator.invalidateLibraryRanking();
+      setReloadStatus(reloadNoteText(p));
+    });
     // Leave the terminal status visible briefly, then let the normal
     // SmallNote text take over again.
     setTimeout(() => setReloadStatus(null), 5000);

@@ -320,6 +320,18 @@ pub fn run() {
                             sql: include_str!("../migrations/012_track_profiles.sql"),
                             kind: MigrationKind::Up,
                         },
+                        Migration {
+                            version: 13,
+                            description: "versioned local song analysis",
+                            sql: include_str!("../migrations/013_song_analysis.sql"),
+                            kind: MigrationKind::Up,
+                        },
+                        Migration {
+                            version: 14,
+                            description: "confirmed playback history",
+                            sql: include_str!("../migrations/014_playback_history.sql"),
+                            kind: MigrationKind::Up,
+                        },
                     ],
                 )
                 .build(),

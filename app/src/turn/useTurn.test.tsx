@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { useTurn } from "./useTurn";
 import { Orchestrator } from "./Orchestrator";
+import { mockRankedLibrary } from "./mockRankedLibrary";
 
 // Uses the Orchestrator stub-friendly constructor
 function makeOrchestrator() {
@@ -22,9 +23,9 @@ function makeOrchestrator() {
         needed_shift: "接住",
       })),
     },
-    library: {
-      prefilter: vi.fn(async () => [{ id: "t1", path: "/x.mp3", origin: "local", added_at: 0, title: "T1" }]),
-    },
+    library: mockRankedLibrary(vi.fn(async () => [
+      { id: "t1", path: "/x.mp3", origin: "local" as const, added_at: 0, title: "T1" },
+    ])),
     soulStore: {
       load: vi.fn(async () => ({
         agent_id: "lyra_001",

@@ -6,6 +6,7 @@ import * as trackProfilesRepo from "../db/repo/trackProfilesRepo";
 import * as featuresRepo from "../db/repo/libraryFeaturesRepo";
 import { getTrack } from "../db/repo/libraryRepo";
 import { routeProvider } from "../agents/route";
+import { AUDIO_ANALYSIS_VERSION, refillLocalAnalysis } from "./extractFeatures";
 
 /** Annotate a list of tracks sequentially (concurrency 1). Per-track failure
  *  never blocks the rest. Returns success count. */
@@ -35,6 +36,7 @@ export async function annotateProfilesForTracks(
         features,
         lyricsExcerpt: lyrics,
       });
+      if (profile.model !== DJ_MODEL_ID) continue;
       await trackProfilesRepo.upsert(profile);
       n++;
     } catch (e) {
@@ -44,21 +46,28 @@ export async function annotateProfilesForTracks(
   return n;
 }
 
-/** Settings "DJ 重新听一遍曲库" — refill missing / stale-model profiles. */
+/** Settings refill: local analysis runs first, even with no DJ provider. */
 export async function profilesRefill(
   opts: { agent?: DjAgent } = {},
-): Promise<{ started: number; succeeded: number; failed: number }> {
-  const ids = await trackProfilesRepo.listMissing(DJ_MODEL_ID);
-  let succeeded = 0;
-  let failed = 0;
+): Promise<{
+  started: number;
+  succeeded: number;
+  failed: number;
+  audio: { started: number; succeeded: number; failed: number };
+}> {
+  const audio = await refillLocalAnalysis();
+  let agent: DjAgent;
+  try {
+    agent = opts.agent ?? new DjAgent({ provider: routeProvider("emotion") });
+  } catch {
+    return { started: 0, succeeded: 0, failed: 0, audio };
+  }
+  const ids = await trackProfilesRepo.listMissing(DJ_MODEL_ID, AUDIO_ANALYSIS_VERSION);
   const tracks: LibraryTrack[] = [];
   for (const id of ids) {
     const t = await getTrack(id).catch(() => null);
     if (t) tracks.push(t);
-    else failed++;
   }
-  const annotated = await annotateProfilesForTracks(tracks, opts);
-  succeeded = annotated;
-  failed += tracks.length - annotated;
-  return { started: ids.length, succeeded, failed };
+  const succeeded = await annotateProfilesForTracks(tracks, { agent });
+  return { started: ids.length, succeeded, failed: ids.length - succeeded, audio };
 }

@@ -38,6 +38,8 @@ export type CompanionInput = {
   candidateFeatures?: Map<string, { track_id: string; bpm: number | null; energy: number | null; valence: number | null }>;
   /** DJ agent profiles for candidate display + intent-aware picking. */
   candidateProfiles?: Map<string, import("../db/repo/trackProfilesRepo").TrackProfile>;
+  /** Scene evidence from the recommendation policy, in candidate priority order. */
+  candidateEvidence?: ReadonlyMap<string, string>;
   /** 这一次 companion.choose 是被什么触发的。用于让 rationale 的口吻贴合场景：
    *   - user-spoke: 用户说了一句话，正常回应
    *   - auto-advance: 上一首刚播完，自然续下一首，用户在听，不在说

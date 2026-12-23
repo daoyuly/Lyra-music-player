@@ -10,6 +10,9 @@ import { createEmbeddingProvider } from "../providers/embeddingProvider";
 import type { EmbeddingProvider } from "../providers/embeddingProvider";
 import type { TargetProfile } from "./types";
 import { padToBpm } from "./padToBpm";
+import { assessCandidateScene } from "../library/candidateScene";
+import { normalizeScenes } from "../library/sceneTaxonomy";
+import type { RankedCandidate } from "../turn/recommendationPolicy";
 
 export type LibraryRepoLike = { listAll(): Promise<LibraryTrack[]> };
 export type FeaturesRepoLike = {
@@ -129,6 +132,7 @@ function shuffle<T>(arr: T[]): T[] {
 function intentMatchBoost(
   profile: TrackProfile | undefined,
   intent: ActiveIntent | undefined,
+  includeScene: boolean,
 ): number {
   if (!intent || !profile) return 0;
   let boost = 0;
@@ -141,10 +145,10 @@ function intentMatchBoost(
     const hay = profile.genres.join(" ").toLowerCase();
     if (genres.some((g) => hay.includes(g.toLowerCase()))) boost += 0.25;
   }
-  const scenes = intent.constraints.scenes;
-  if (scenes && scenes.length > 0) {
-    const hay = profile.scenes.join(" ").toLowerCase();
-    if (scenes.some((s) => hay.includes(s.toLowerCase()))) boost += 0.15;
+  const scenes = includeScene ? intent.constraints.scenes : undefined;
+  if (scenes?.length) {
+    const rawLabels = profile.scenes.join(" ").toLowerCase();
+    if (scenes.some((s) => rawLabels.includes(s.toLowerCase()))) boost += 0.15;
   }
   return boost;
 }
@@ -190,12 +194,35 @@ export class LibraryAgent {
     intent?: ActiveIntent,
     rankBy: PrefilterRank = "blended",
   ): Promise<LibraryTrack[]> {
+    const ranked = await this.rank(target, currentPAD, excludeIds, intent, rankBy, false);
+    return ranked.slice(0, limit).map((candidate) => candidate.track);
+  }
+
+  /** Expose the evidence separately so a high base score cannot override scene fit. */
+  async rankCandidates(
+    target: TargetProfile,
+    currentPAD: PAD,
+    limit = Infinity,
+    excludeIds?: ReadonlySet<string>,
+    intent?: ActiveIntent,
+    rankBy: PrefilterRank = "blended",
+  ): Promise<RankedCandidate[]> {
+    const ranked = await this.rank(target, currentPAD, excludeIds, intent, rankBy, true);
+    return ranked.slice(0, limit);
+  }
+
+  private async rank(
+    target: TargetProfile,
+    currentPAD: PAD,
+    excludeIds: ReadonlySet<string> | undefined,
+    intent: ActiveIntent | undefined,
+    rankBy: PrefilterRank,
+    recommendation: boolean,
+  ): Promise<RankedCandidate[]> {
     const tokens = tokenize(target);
     const allRaw = await this.repo.listAll();
-    let all =
-      excludeIds && excludeIds.size > 0
-        ? allRaw.filter((t) => !excludeIds.has(t.id))
-        : allRaw;
+    const isAllowedId = (t: LibraryTrack) => !excludeIds?.has(t.id);
+    let all = recommendation ? allRaw : allRaw.filter(isAllowedId);
     if (all.length === 0) return [];
 
     const ids = all.map((t) => t.id);
@@ -213,10 +240,13 @@ export class LibraryAgent {
       const hard = all.filter((t) =>
         matchesHardLanguage(profilesByTrack.get(t.id), wantLangs),
       );
-      if (hard.length > 0) {
+      if (hard.length > 0 || recommendation) {
+        // A scene or cooldown fallback must never relax an explicit language.
         all = hard;
       }
     }
+    if (recommendation) all = all.filter(isAllowedId);
+    if (all.length === 0) return [];
 
     const provider = await this.makeProvider().catch(() => null);
     const scoredIds = all.map((t) => t.id);
@@ -229,7 +259,7 @@ export class LibraryAgent {
     ]);
 
     const rawKeyword = all.map((t) => keywordScore(t, tokens));
-    const maxHits = Math.max(...rawKeyword, 0);
+    const maxHits = rawKeyword.reduce((max, hits) => Math.max(max, hits), 0);
     const anyKeyword = maxHits > 0;
     // "any features" means at least one row has a usable (non-null) axis.
     // A features table full of all-null rows must NOT count — otherwise the
@@ -249,21 +279,25 @@ export class LibraryAgent {
     // Intent-emotion order must stay deterministic. Shuffling ties would
     // reshuffle the session queue every time the mood bucket is rebuilt.
     if (
-      rankBy !== "intent-emotion" &&
+      !recommendation && rankBy !== "intent-emotion" &&
       !anyKeyword &&
       !anyFeatures &&
       !anySem &&
       !anyBpm &&
       !anyIntentBoost
     ) {
-      return shuffle(all).slice(0, limit);
+      return shuffle(all).map((track) => ({ track, score: 0, scene: "unrestricted" }));
     }
 
-    const scored = all.map((t, i) => {
+    const requestedScenes = recommendation ? normalizeScenes(intent?.constraints.scenes) : [];
+    const scored = all.map((t, i): RankedCandidate => {
       const scores: Partial<Record<SignalKey, number>> = {};
       if (anyKeyword) scores.kw = normaliseKeyword(rawKeyword[i], maxHits);
       const feats = featuresByTrack.get(t.id);
-      if (feats && (feats.energy !== null || feats.valence !== null)) {
+      if (recommendation && feats?.energy != null && feats.acoustics?.coverage !== "missing") {
+        // `valence` in existing rows is spectral brightness, not perceived pleasure.
+        scores.pad = 1 - Math.abs((currentPAD.a + 1) / 2 - feats.energy);
+      } else if (!recommendation && feats && (feats.energy !== null || feats.valence !== null)) {
         scores.pad = 1 - padDistance(currentPAD, feats);
       }
       if (anyBpm) {
@@ -278,23 +312,24 @@ export class LibraryAgent {
       ) {
         scores.sem = 1 - cosineDistance(targetVec, lyrEmb.embedding);
       }
+      const profile = profilesByTrack.get(t.id);
+      const scene = assessCandidateScene(requestedScenes, profile, feats);
+      const boost = intentMatchBoost(profile, intent, !recommendation);
       if (rankBy === "intent-emotion") {
         const emotion = scores.pad ?? 0.5;
-        const boost = intentMatchBoost(profilesByTrack.get(t.id), intent);
         const tie = combineWeighted({
           ...(scores.kw !== undefined ? { kw: scores.kw } : {}),
           ...(scores.sem !== undefined ? { sem: scores.sem } : {}),
           ...(scores.bpm !== undefined ? { bpm: scores.bpm } : {}),
         });
         const intentAxis = intent ? (boost / INTENT_BOOST_MAX) * INTENT_AXIS : 0;
-        return { t, score: intentAxis + emotion + tie * INTENT_EMOTION_TIE };
+        return { track: t, score: intentAxis + emotion + tie * INTENT_EMOTION_TIE, ...scene };
       }
       const base = combineWeighted(scores);
-      const boost = intentMatchBoost(profilesByTrack.get(t.id), intent);
-      return { t, score: base + boost };
+      return { track: t, score: base + boost, ...scene };
     });
 
     scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, limit).map((s) => s.t);
+    return scored;
   }
 }

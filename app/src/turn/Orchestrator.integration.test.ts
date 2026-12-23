@@ -16,6 +16,7 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Orchestrator } from "./Orchestrator";
+import { mockRankedLibrary } from "./mockRankedLibrary";
 import type { CurrentEmotion, LibraryTrack, DialogueTurn, SoulState } from "../types";
 import * as memoryContext from "../memory/context";
 import { EMPTY_MEMORY } from "../memory/parser";
@@ -281,9 +282,7 @@ function makeIntegrationDeps(turnCounter: { n: number }) {
     }),
   };
 
-  const library = {
-    prefilter: vi.fn(async () => TRACKS),
-  };
+  const library = mockRankedLibrary(vi.fn(async () => TRACKS));
 
   const soulStore = {
     load: vi.fn(async () => soul),

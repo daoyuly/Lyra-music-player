@@ -187,14 +187,15 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
   const onDjRefill = () => {
     if (djRefilling) return;
     setDjRefilling(true);
-    setScanStatus("DJ is listening through the library…");
+    setScanStatus("正在分析本地音频并补齐 DJ 档案…");
     void profilesRefill()
       .then((r) => {
         setScanStatus(
-          `DJ profiles: ${r.succeeded} annotated, ${r.failed} failed (of ${r.started}).`,
+          `本地音频：${r.audio.succeeded}/${r.audio.started} 首完成，${r.audio.failed} 首待重试。` +
+          ` DJ 档案：${r.succeeded}/${r.started} 首完成，${r.failed} 首失败。`,
         );
       })
-      .catch(() => setScanStatus("DJ annotate failed — check console / API key."))
+      .catch(() => setScanStatus("曲库分析未完成，可重试。"))
       .finally(() => setDjRefilling(false));
   };
 
