@@ -102,3 +102,14 @@ describe("InputBox", () => {
     vi.useRealTimers();
   });
 });
+
+it("does not submit Chinese IME candidates as requests", () => {
+  const submit = vi.fn();
+  render(<InputBox onSubmit={submit} />);
+  const input = screen.getByTestId("lyra-input");
+  fireEvent.change(input, { target: { value: "听歌" } });
+  fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(submit).toHaveBeenCalledWith("听歌");
+});

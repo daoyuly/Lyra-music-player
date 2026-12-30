@@ -1,3 +1,4 @@
+import { consentSignal } from "../privacy/consent";
 // annotateProfiles — DJ agent batch annotation for import + Settings refill
 
 import type { LibraryTrack } from "../types";
@@ -14,7 +15,8 @@ export async function annotateProfilesForTracks(
   tracks: LibraryTrack[],
   opts: { agent?: DjAgent } = {},
 ): Promise<number> {
-  if (tracks.length === 0) return 0;
+  const grant = consentSignal("dj");
+  if (grant.aborted || tracks.length === 0) return 0;
   let agent = opts.agent;
   if (!agent) {
     try {
@@ -26,16 +28,19 @@ export async function annotateProfilesForTracks(
 
   let n = 0;
   for (const t of tracks) {
+    if (grant.aborted) break;
     try {
       const [features, lyrics] = await Promise.all([
         featuresRepo.getByTrackId(t.id).catch(() => null),
         extractLyricsExcerpt(t.path),
       ]);
+      if (grant.aborted) break;
       const profile = await agent.annotate({
         track: t,
         features,
         lyricsExcerpt: lyrics,
       });
+      if (grant.aborted) break;
       if (profile.model !== DJ_MODEL_ID) continue;
       await trackProfilesRepo.upsert(profile);
       n++;
@@ -55,7 +60,9 @@ export async function profilesRefill(
   failed: number;
   audio: { started: number; succeeded: number; failed: number };
 }> {
+  const grant = consentSignal("dj");
   const audio = await refillLocalAnalysis();
+  if (grant.aborted) return { started: 0, succeeded: 0, failed: 0, audio };
   let agent: DjAgent;
   try {
     agent = opts.agent ?? new DjAgent({ provider: routeProvider("emotion") });
@@ -65,9 +72,10 @@ export async function profilesRefill(
   const ids = await trackProfilesRepo.listMissing(DJ_MODEL_ID, AUDIO_ANALYSIS_VERSION);
   const tracks: LibraryTrack[] = [];
   for (const id of ids) {
+    if (grant.aborted) break;
     const t = await getTrack(id).catch(() => null);
     if (t) tracks.push(t);
   }
-  const succeeded = await annotateProfilesForTracks(tracks, { agent });
+  const succeeded = grant.aborted ? 0 : await annotateProfilesForTracks(tracks, { agent });
   return { started: ids.length, succeeded, failed: ids.length - succeeded, audio };
 }

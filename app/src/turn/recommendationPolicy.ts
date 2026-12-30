@@ -1,5 +1,6 @@
 import type { LibraryTrack } from "../types";
 import {
+  HOUR_MS, PLAYBACK_COOLDOWN_MS, PLAYBACK_HISTORY_MS,
   normalizeMusicCredit, playbackIdentity, sameRecording,
   type PlaybackEvent, type PlaybackIdentity,
 } from "./playbackHistory";
@@ -21,16 +22,21 @@ export type RecommendationSelection = {
   available: number;
   poolSize: number;
   hourlyUniqueRecordings: number;
+  drawPoolSize?: number;
+  /** Raw score bounds before history penalties, [min, max]. */
+  drawScoreRange?: [number, number];
 };
 
 type Options = {
   draw: number;
+  now?: number;
   limit: number;
   /** Show rundowns may use other tracks in the same tier after the first pick. */
   includeLowerScores?: boolean;
   exclude?: readonly PlaybackIdentity[];
 };
 
+const MIN_DRAW_POOL = 50;
 const SCORE_BAND = 0.12;
 const SAME_ARTIST_WEIGHT = 0.45;
 
@@ -44,52 +50,92 @@ export function seededRandom(seed: number): () => number {
   };
 }
 
-export function countDistinctRecordings(identities: readonly PlaybackIdentity[]): number {
-  const distinct: PlaybackIdentity[] = [];
-  for (const identity of identities) {
-    if (!distinct.some((other) => sameRecording(identity, other))) distinct.push(identity);
-  }
-  return distinct.length;
+// The week-long history can contain thousands of plays. Only compare recordings
+// sharing a possible identity key, and still verify version/length via sameRecording.
+function identityKeys(identity: PlaybackIdentity): string[] {
+  const keys = ["id:" + identity.trackId];
+  if (identity.path) keys.push("path:" + identity.path);
+  if (identity.contentHash) keys.push("hash:" + identity.contentHash);
+  const title = normalizeMusicCredit(identity.title);
+  const artist = normalizeMusicCredit(identity.artist);
+  if (title && artist) keys.push("credit:" + JSON.stringify([title, artist]));
+  return keys;
 }
 
-type Entry = { candidate: RankedCandidate; identity: PlaybackIdentity; lastPlayed: number | null };
+class RecordingIndex<T extends { identity: PlaybackIdentity }> {
+  private readonly rows = new Map<string, T[]>();
 
-function uniqueEntries(entries: Entry[]): Entry[] {
-  const ids = new Set<string>();
-  const paths = new Set<string>();
-  const credits = new Map<string, PlaybackIdentity[]>();
-  return entries.filter(({ identity }) => {
-    if (ids.has(identity.trackId) || (identity.path && paths.has(identity.path))) return false;
-    ids.add(identity.trackId);
-    if (identity.path) paths.add(identity.path);
-    const title = normalizeMusicCredit(identity.title);
-    const artist = normalizeMusicCredit(identity.artist);
-    if (!title || !artist) return true;
-    const key = JSON.stringify([title, artist]);
-    const copies = credits.get(key);
-    if (copies?.some((copy) => sameRecording(identity, copy))) return false;
-    if (copies) copies.push(identity);
-    else credits.set(key, [identity]);
+  add(row: T): void {
+    for (const key of identityKeys(row.identity)) {
+      const bucket = this.rows.get(key);
+      if (bucket) bucket.push(row);
+      else this.rows.set(key, [row]);
+    }
+  }
+
+  matches(identity: PlaybackIdentity): Set<T> {
+    const matches = new Set<T>();
+    for (const key of identityKeys(identity)) {
+      const bucket = this.rows.get(key);
+      if (!bucket) continue;
+      for (const row of bucket) {
+        if (!matches.has(row) && sameRecording(identity, row.identity)) matches.add(row);
+      }
+    }
+    return matches;
+  }
+}
+
+function distinct<T extends { identity: PlaybackIdentity }>(rows: T[]): T[] {
+  const seen = new RecordingIndex<T>();
+  return rows.filter(row => {
+    if (seen.matches(row.identity).size) return false;
+    seen.add(row);
     return true;
   });
 }
 
-function orderFresh(
-  entries: Entry[], opts: Options, latestArtist: string,
-): RankedCandidate[] {
-  const sorted = uniqueEntries(entries.sort((a, b) => b.candidate.score - a.candidate.score));
-  if (sorted.length === 0 || opts.limit <= 0) return [];
-  const best = sorted[0].candidate.score;
-  const band = sorted.filter((e) => best - e.candidate.score <= SCORE_BAND);
-  const weights = band.map((e) => {
+export function countDistinctRecordings(identities: readonly PlaybackIdentity[]): number {
+  return distinct(identities.map(identity => ({ identity }))).length;
+}
+
+type Entry = {
+  candidate: RankedCandidate;
+  identity: PlaybackIdentity;
+  lastPlayed: number | null;
+  adjusted: number;
+};
+
+function orderFresh(entries: Entry[], opts: Options, latestArtist: string) {
+  const sorted = distinct(entries.sort((a, b) => b.adjusted - a.adjusted));
+  const best = sorted[0].adjusted;
+  // Widen a narrow peak, keeping ties at the cutoff. A tiny library still
+  // respects the normal quality band instead of drawing from its whole tail.
+  const cutoff = Math.min(best - SCORE_BAND, sorted[MIN_DRAW_POOL - 1]?.adjusted ?? best);
+  const band = sorted.filter(e => e.adjusted >= cutoff);
+  const scores = band.map(e => e.candidate.score);
+  const drawScoreRange: [number, number] = [
+    scores.reduce((a, b) => Math.min(a, b)), scores.reduce((a, b) => Math.max(a, b)),
+  ];
+  const drawPoolSize = band.length;
+  const choices: RankedCandidate[] = [];
+  const weights = band.map(e => {
     const sameArtist = latestArtist && latestArtist === normalizeMusicCredit(e.identity.artist);
-    const quality = Math.exp((e.candidate.score - best) / SCORE_BAND);
-    return quality * (sameArtist ? SAME_ARTIST_WEIGHT : 1);
+    return Math.exp((e.adjusted - best) / SCORE_BAND) * (sameArtist ? SAME_ARTIST_WEIGHT : 1);
   });
-  let cursor = opts.draw * weights.reduce((sum, w) => sum + w, 0);
-  const picked = band[weights.findIndex((w) => (cursor -= w) < 0)] ?? band[band.length - 1];
-  const others = (opts.includeLowerScores ? sorted : band).filter((entry) => entry !== picked);
-  return [picked, ...others.slice(0, opts.limit - 1)].map((e) => e.candidate);
+  // Derive additional draws from the first to preserve reproducibility and
+  // keep the orchestrator's random stream independent of the requested limit.
+  const random = seededRandom(Math.floor(opts.draw * 0x1_0000_0000));
+  while (band.length && choices.length < opts.limit) {
+    let cursor = (choices.length ? random() : opts.draw) * weights.reduce((sum, w) => sum + w, 0);
+    const index = weights.findIndex(w => (cursor -= w) < 0);
+    choices.push(band.splice(index, 1)[0].candidate);
+    weights.splice(index, 1);
+  }
+  if (opts.includeLowerScores && choices.length < opts.limit) {
+    choices.push(...sorted.slice(drawPoolSize, opts.limit).map(e => e.candidate));
+  }
+  return { choices, drawPoolSize, drawScoreRange };
 }
 
 /** Scene and cooldown are pool selection rules, not points the score can outbid. */
@@ -98,51 +144,62 @@ export function chooseRecommendations(
   recent: readonly PlaybackEvent[],
   opts: Options,
 ): RecommendationSelection {
-  const entries: Entry[] = [];
+  const now = opts.now ?? recent.reduce((t, e) => Math.max(t, e.startedAt), 0);
+  const history = new RecordingIndex<PlaybackEvent>();
+  const hourly: PlaybackIdentity[] = [];
+  let latest: PlaybackEvent | undefined;
+  for (const event of recent) {
+    if (event.startedAt <= now - PLAYBACK_HISTORY_MS || event.startedAt > now) continue;
+    history.add(event);
+    if (event.startedAt > now - HOUR_MS) hourly.push(event.identity);
+    if (!latest || event.startedAt >= latest.startedAt) latest = event;
+  }
+  const excluded = new RecordingIndex<{ identity: PlaybackIdentity }>();
+  for (const identity of opts.exclude ?? []) excluded.add({ identity });
+  const fresh: Entry[] = [];
+  const repeats: Entry[] = [];
+  let available = 0;
   for (const candidate of ranked) {
     const identity = playbackIdentity(candidate.track);
-    if (opts.exclude?.some((other) => sameRecording(identity, other))) continue;
+    if (opts.exclude?.length && excluded.matches(identity).size) continue;
+    available++;
+    if (candidate.scene === "conflict") continue;
+    const plays = history.matches(identity);
     let lastPlayed: number | null = null;
-    for (const event of recent) {
-      if (sameRecording(identity, event.identity) &&
-          (lastPlayed === null || lastPlayed < event.startedAt)) lastPlayed = event.startedAt;
+    for (const play of plays) {
+      if (lastPlayed === null || play.startedAt > lastPlayed) lastPlayed = play.startedAt;
     }
-    entries.push({ candidate, identity, lastPlayed });
+    // One play costs half a score band, with diminishing returns. A play in
+    // the last day costs another 1.5 bands, promoting week-unheard tracks.
+    const penalty = SCORE_BAND * (0.5 * Math.log2(1 + plays.size) +
+      (lastPlayed !== null && lastPlayed > now - 24 * HOUR_MS ? 1.5 : 0));
+    const pool = lastPlayed !== null && lastPlayed > now - PLAYBACK_COOLDOWN_MS ? repeats : fresh;
+    pool.push({ candidate, identity, lastPlayed, adjusted: candidate.score - penalty });
   }
-  const latest = recent.reduce<PlaybackEvent | null>(
-    (current, event) => current && current.startedAt > event.startedAt ? current : event, null,
-  );
   const latestArtist = normalizeMusicCredit(latest?.identity.artist);
-  const stats = {
-    available: entries.length,
-    hourlyUniqueRecordings: countDistinctRecordings(recent.map((event) => event.identity)),
-  };
-  const fresh = entries.filter((e) => e.lastPlayed === null);
+  const stats = { available, hourlyUniqueRecordings: countDistinctRecordings(hourly) };
   const buckets: Array<[SelectionReason, Entry[]]> = [
-    ["scene-match", fresh.filter((e) => e.candidate.scene === "exact")],
-    ["fresh", fresh.filter((e) => e.candidate.scene === "unrestricted")],
-    ["nearby-scene", fresh.filter((e) => e.candidate.scene === "nearby" || e.candidate.scene === "acoustic")],
+    ["scene-match", fresh.filter(e => e.candidate.scene === "exact")],
+    ["fresh", fresh.filter(e => e.candidate.scene === "unrestricted")],
+    ["nearby-scene", fresh.filter(e => e.candidate.scene === "nearby" || e.candidate.scene === "acoustic")],
+    ["unknown-scene", fresh.filter(e => e.candidate.scene === "unknown")],
   ];
   for (const [reason, pool] of buckets) {
-    if (pool.length) return { ...stats, reason, poolSize: pool.length, choices: orderFresh(pool, opts, latestArtist) };
+    if (pool.length) return { ...stats, reason, poolSize: pool.length, ...orderFresh(pool, opts, latestArtist) };
   }
 
-  const repeats = entries.filter((e) => e.lastPlayed !== null && e.candidate.scene !== "conflict");
-  const compatible = repeats.filter((e) => e.candidate.scene !== "unknown");
-  const chooseOldest = (pool: Entry[], reason: SelectionReason): RecommendationSelection => ({
-    ...stats, reason, poolSize: pool.length,
-    choices: pool.sort((a, b) =>
-      a.lastPlayed! - b.lastPlayed! || b.candidate.score - a.candidate.score,
-    ).slice(0, 1).map((e) => e.candidate),
-  });
-  if (compatible.length) return chooseOldest(compatible, "cooldown-exhausted");
-
-  // Missing tags are not conflicting tags. Allow an exploratory choice only
-  // when there isn't a better-supported track, and surface the uncertainty.
-  const unknown = fresh.filter((e) => e.candidate.scene === "unknown");
-  if (unknown.length) {
-    return { ...stats, reason: "unknown-scene", poolSize: unknown.length, choices: orderFresh(unknown, opts, latestArtist) };
+  if (!repeats.length || opts.limit <= 0) {
+    return { ...stats, reason: "no-compatible-candidates", poolSize: 0, drawPoolSize: 0, choices: [] };
   }
-  if (repeats.length) return chooseOldest(repeats, "unknown-scene-repeat");
-  return { ...stats, reason: "no-compatible-candidates", poolSize: 0, choices: [] };
+  // The last recording is only replayable if there is no other non-conflict option.
+  const alternatives = repeats.filter(e => !latest || !sameRecording(e.identity, latest.identity));
+  const eligible = alternatives.length ? alternatives : repeats;
+  const known = eligible.filter(e => e.candidate.scene !== "unknown");
+  const pool = known.length ? known : eligible;
+  const [oldest] = pool.sort((a, b) => a.lastPlayed! - b.lastPlayed! || b.adjusted - a.adjusted);
+  return {
+    ...stats, reason: known.length ? "cooldown-exhausted" : "unknown-scene-repeat",
+    poolSize: pool.length, drawPoolSize: 1, choices: [oldest.candidate],
+    drawScoreRange: [oldest.candidate.score, oldest.candidate.score],
+  };
 }

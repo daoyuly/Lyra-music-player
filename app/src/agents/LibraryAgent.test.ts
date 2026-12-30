@@ -1,4 +1,6 @@
-import { describe, it, expect } from "vitest";
+import { chooseRecommendations } from "../turn/recommendationPolicy";
+import { playbackIdentity } from "../turn/playbackHistory";
+import { describe, it, expect, vi } from "vitest";
 import { LibraryAgent } from "./LibraryAgent";
 import type { LibraryTrack, PAD } from "../types";
 import type { LyricsEmbedding } from "../db/repo/lyricsEmbeddingsRepo";
@@ -527,5 +529,109 @@ describe("LibraryAgent.prefilter", () => {
       }, "intent-emotion");
       expect(out.map((t) => t.id)).toEqual(["near", "far"]);
     });
+  });
+});
+
+describe("LibraryAgent automatic energy calibration", () => {
+  function agentFor(tracks: LibraryTrack[], energy: (index: number) => number | null) {
+    const features = new Map(tracks.map((song, i) => [song.id, {
+      track_id: song.id, energy: energy(i), valence: null, bpm: null,
+    }]));
+    return new LibraryAgent({
+      repo: { listAll: async () => tracks },
+      features: { getBatch: async () => features },
+      lyrics: { getBatch: async () => new Map() },
+      makeProvider: async () => null,
+    });
+  }
+
+  it("targets a middle percentile in a low-energy library instead of its handful of loud outliers", async () => {
+    const tracks = Array.from({ length: 1000 }, (_, i) => track(String(i), "Song", "Artist"));
+    const agent = agentFor(tracks, i => i < 992 ? 0.02 + i * 0.0002 : 0.51);
+    const rank = (a: number) => agent.rankCandidates("延续", { ...neutralPAD, a }, Infinity, undefined, undefined, "intent-emotion");
+    const normal = await rank(0.1);
+    expect(Number(normal[0].track.id)).toBeCloseTo(550, -1);
+    expect(normal.filter(item => normal[0].score - item.score <= 0.12).length).toBeGreaterThan(200);
+    expect(Number((await rank(0.9))[0].track.id)).toBeGreaterThan(900);
+    expect(Number((await rank(-0.9))[0].track.id)).toBeLessThan(100);
+  });
+
+  it("counts copies once, keeps equal energies tied and ignores missing analysis", async () => {
+    const tracks = ["a", "copy", "b", "c", "missing"].map((id, i) => ({
+      ...track(id, "Song", "Artist"), content_hash: i < 2 ? "same" : id,
+    }));
+    const agent = agentFor(tracks, i => [0.1, 0.1, 0.2, 0.2, null][i]);
+    const ranked = await agent.rankCandidates("延续", { ...neutralPAD, a: -1 }, Infinity, undefined, undefined, "intent-emotion");
+    const scores = new Map(ranked.map(({ track, score }) => [track.id, score]));
+    expect(scores.get("a")).toBeCloseTo(5 / 6);
+    expect(scores.get("copy")).toBe(scores.get("a"));
+    expect(scores.get("b")).toBeCloseTo(1 / 3);
+    expect(scores.get("c")).toBe(scores.get("b"));
+    expect(scores.get("missing")).toBe(0.5);
+  });
+
+  it("matches missing metadata by basename only and keeps playback identity intact", async () => {
+    const songs = [
+      { ...track("one", "Other", "Tagged"), path: "/Coldplay/Other.mp3" },
+      { ...track("two", "", ""), path: "/music/0457-Coldplay - Magic.mp3" },
+    ];
+    const agent = agentFor(songs, () => null);
+    const ranked = await agent.rankCandidates("Coldplay", neutralPAD);
+    expect(ranked[0].track).toBe(songs[1]);
+    expect(ranked[0].track).toMatchObject({ title: "", artist: "" });
+    expect(ranked[1].score).toBe(0);
+  });
+});
+
+describe("LibraryAgent.rankLocalCandidates", () => {
+  const catalog = [
+    ...Array.from({ length: 100 }, (_, i) => track("other" + i, "普通歌曲" + i, "艺人" + i)),
+    track("named", "晴天", "周杰伦"),
+    track("otherJay", "夜曲", "周杰伦"),
+    { ...track("untagged", "", ""), path: "/music/0457-Coldplay - Magic.mp3" },
+  ];
+  const makeProvider = vi.fn(async () => null);
+  const lyrics = { getBatch: vi.fn(async () => new Map()) };
+  const agent = new LibraryAgent({
+    repo: { listAll: async () => catalog }, makeProvider, lyrics,
+    features: { getBatch: async () => new Map(catalog.map((song, i) => [song.id, {
+      track_id: song.id, energy: i / 500, bpm: 100, valence: 0.2,
+    }])) },
+  });
+
+  it("makes both local paths independent of lyrics and embedding providers", async () => {
+    for (const mode of ["blended", "intent-emotion"] as const) {
+      const ranked = await agent.rankLocalCandidates("来点音乐", neutralPAD, 1, undefined, undefined, mode);
+      expect(ranked[0].track.id).toBe("other51");
+    }
+    expect(makeProvider).not.toHaveBeenCalled();
+    expect(lyrics.getBatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["给我放一首周杰伦的《晴天》", "named"],
+    ["我想听周杰伦的晴天", "named"],
+    ["播放 Coldplay", "untagged"],
+    ["play Magic", "untagged"],
+  ])("prioritizes %s even after widening the random pool", async (query, id) => {
+    const ranked = await agent.rankLocalCandidates(query, neutralPAD);
+    const result = chooseRecommendations(ranked, [], { draw: 0.999, limit: 1 });
+    expect(result.choices[0].track.id).toBe(id);
+    expect(result.drawPoolSize).toBeGreaterThanOrEqual(50);
+    const recent = [{ turnId: "p", startedAt: 1, identity: playbackIdentity(result.choices[0].track) }];
+    expect(chooseRecommendations(ranked, recent, { now: 2, draw: 0, limit: 1 }).choices[0].track.id).not.toBe(id);
+  });
+
+  it("never bypasses an explicit language, scene, or exclusion for a named request", async () => {
+    const intent = {
+      rawText: "粤语", constraints: { languages: ["yue"] }, persistence: "once" as const,
+      source: "user-explicit" as const, createdAt: 1, turnId: "t",
+    };
+    expect(await agent.rankLocalCandidates("播放晴天", neutralPAD, Infinity, undefined, intent)).toEqual([]);
+    const ranked = await agent.rankLocalCandidates("听周杰伦的歌", neutralPAD, Infinity, new Set(["named"]),
+      { ...intent, constraints: { scenes: ["雨天"] } });
+    expect(ranked[0].track.id).toBe("otherJay");
+    expect(ranked[0].scene).toBe("unknown");
+    expect(ranked.some(r => r.track.id === "named")).toBe(false);
   });
 });

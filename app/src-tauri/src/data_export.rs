@@ -9,7 +9,6 @@
 use serde_json::{json, Value};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Column, Row, SqlitePool, TypeInfo};
-use std::str::FromStr;
 use tauri::Manager;
 
 /// Tables exported. `product_events` is included; if the table doesn't exist
@@ -28,16 +27,13 @@ const EXPORT_TABLES: &[&str] = &[
 async fn open_pool(app: &tauri::AppHandle) -> Result<SqlitePool, String> {
     let db_path = app
         .path()
-        .app_data_dir()
+        .app_config_dir()
         .map_err(|e| e.to_string())?
         .join("lyra.db");
 
-    let opts = SqliteConnectOptions::from_str(&format!(
-        "sqlite://{}",
-        db_path.to_string_lossy()
-    ))
-    .map_err(|e| e.to_string())?
-    .read_only(true);
+    let opts = SqliteConnectOptions::new()
+        .filename(db_path)
+        .read_only(true);
 
     SqlitePool::connect_with(opts)
         .await
@@ -132,9 +128,13 @@ pub async fn data_export(app: tauri::AppHandle, target_path: String) -> Result<u
 pub async fn data_wipe(app: tauri::AppHandle) -> Result<(), String> {
     let db_path = app
         .path()
-        .app_data_dir()
+        .app_config_dir()
         .map_err(|e| e.to_string())?
         .join("lyra.db");
+
+    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    crate::library_upgrade::wipe_backups(&config_dir)
+        .map_err(|e| format!("remove database upgrade backups: {e}"))?;
 
     if db_path.exists() {
         tokio::fs::remove_file(&db_path)

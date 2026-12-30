@@ -1,3 +1,7 @@
+import { isWindows } from "./lib/platform";
+import { initConsent, isAllowed, consentSignal, withConsent } from "./privacy/consent";
+import { recordFirstOpen } from "./db/repo/productEventsRepo";
+import { LibraryGate } from "./home/LibraryGate";
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import "./App.css";
 import { Settings } from "./settings/Settings";
@@ -5,6 +9,7 @@ import { HomeView } from "./home/HomeView";
 import { bootProviders } from "./providers/boot";
 import { createDefaultOrchestrator } from "./turn/createOrchestrator";
 import type { Orchestrator } from "./turn/Orchestrator";
+import { backfillContentHashes } from "./library/libraryScan";
 import { refillLocalAnalysis } from "./library/extractFeatures";
 import { bindGlobalKeys } from "./home/keyboard";
 import { reflectNow } from "./reflect/trigger";
@@ -46,12 +51,12 @@ function createAir(): AirBundle {
   const mouth = createSystemMouth();
   const broadcaster = createBroadcaster(mouth);
   return {
-    desk: new AirDesk((bulletin) => broadcaster.air(bulletin)),
+    desk: new AirDesk((bulletin) => broadcaster.air(bulletin), undefined, () => consentSignal("voice")),
     showVoice: createShowVoice(mouth),
   };
 }
 
-function createAppScheduler(
+export function createAppScheduler(
   dailyTimeHHMM: string,
   idleMinutes: number,
   weeklyTimeHHMM: string,
@@ -61,8 +66,9 @@ function createAppScheduler(
     dailyTimeHHMM,
     idleMinutes,
     weeklyTimeHHMM,
+    canRun: isAllowed,
     runReflect: async () => {
-      const result = await reflectNow();
+      const result = await withConsent("reflect", reflectNow);
       if (!result || typeof result.dreamNarrative !== "string") return;
       const bulletin = taskBulletin(
         reflectSpoken(result.dreamNarrative, result.appliedFacts),
@@ -70,7 +76,7 @@ function createAppScheduler(
       if (bulletin) desk.post(bulletin);
     },
     runWeekly: async () => {
-      const result = await autoWeeklyTrigger();
+      const result = await withConsent("weekly", autoWeeklyTrigger);
       if (!result) return;
       const spoken = weeklySpoken(
         result.skipped
@@ -88,6 +94,8 @@ function createAppScheduler(
     setLastWeeklyDate: (iso) => setSecret(SECRET_KEYS.weeklyLastRunDate, iso),
   });
 }
+
+const firstOpenAt = Date.now();
 
 async function bootMemory(): Promise<void> {
   try {
@@ -132,7 +140,9 @@ function App() {
   const todayFirstOpenRef = useRef(true);
 
   useEffect(() => {
-    bootProviders()
+    void recordFirstOpen(firstOpenAt).catch(() => {});
+    initConsent()
+      .then(() => bootProviders())
       .catch(() => {})
       .then(() => bootMemory())
       .catch(() => {})
@@ -199,11 +209,14 @@ function App() {
   useEffect(() => {
     if (!bootDone) return;
     // Analyze older local files on upgrade without blocking playback or using a provider.
+    void backfillContentHashes()
+      .catch((error) => console.warn("[lyra] library hash backfill failed:", error));
     void refillLocalAnalysis()
       .catch((error) => console.warn("[lyra] local song analysis refill failed:", error));
   }, [bootDone]);
 
   const runProactiveEngineTick = useCallback(async (todayFirstOpen: boolean) => {
+    if (!isAllowed("proactive")) return;
     const engine = proactiveEngineRef.current;
     if (!engine) return;
     let sharedMemories: RuleContext["sharedMemories"] = [];
@@ -255,8 +268,9 @@ function App() {
 
   const handleReflectNow = useCallback(() => {
     if (reflecting) return;
+    if (!isAllowed("reflect")) { setSettingsOpen(true); return; }
     setReflecting(true);
-    reflectNow().finally(() => setReflecting(false));
+    withConsent("reflect", reflectNow).catch(() => {}).finally(() => setReflecting(false));
   }, [reflecting]);
 
   useEffect(() => {
@@ -299,6 +313,7 @@ function App() {
   // 未授权时 Rust 侧监听线程静默退出,音量维持 1.0,相当于无操作。
   // 默认关(需要权限,不能默认开),用户在 Settings 里勾选即持久化。
   useEffect(() => {
+    if (isWindows()) return;
     let cancelled = false;
     (async () => {
       const stored = await getSecret(SECRET_KEYS.dynamicVolumeEnabled).catch(() => null);
@@ -366,6 +381,7 @@ function App() {
           const features = aggregatePerception(perceptionBus);
           const weather = await ensureWeatherSnapshot({
             enabled: weatherEnabled,
+            signal: consentSignal("weather"),
             manualLat,
             manualLon,
           });
@@ -430,19 +446,22 @@ function App() {
           <span style={{ color: "#fff", fontSize: "1.5rem" }}>Lyra is dreaming…</span>
         </div>
       )}
-      <HomeView
-        onOpenSettings={() => setSettingsOpen(true)}
-        onOpenDataExplorer={(tab) => {
-          setDataExplorerInitialTab(tab);
-          setDataExplorerOpen(true);
-        }}
-        onOpenHelp={() => setHelpOpen(true)}
-        orchestrator={orchestrator}
-        onWeek={async () => {
-          const html = await onDemandWeeklyOpen();
-          if (html) setWeeklyHtml(html);
-        }}
-      />
+      <LibraryGate ready={!!orchestrator} onOpenSettings={() => setSettingsOpen(true)}>
+        <HomeView
+          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenDataExplorer={(tab) => {
+            setDataExplorerInitialTab(tab);
+            setDataExplorerOpen(true);
+          }}
+          onOpenHelp={() => setHelpOpen(true)}
+          orchestrator={orchestrator}
+          onWeek={async () => {
+            const html = await onDemandWeeklyOpen();
+            if (html) setWeeklyHtml(html);
+            else if (!isAllowed("weekly")) setSettingsOpen(true);
+          }}
+        />
+      </LibraryGate>
       <Settings open={settingsOpen} onClose={() => setSettingsOpen(false)} onSchedulerUpdate={handleSchedulerUpdate} />
       <RoadmapBoard open={roadmapOpen} onClose={() => setRoadmapOpen(false)} />
       <DataExplorer

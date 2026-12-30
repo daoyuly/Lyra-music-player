@@ -62,3 +62,9 @@ describe("songDisplayArtist", () => {
     expect(songDisplayArtist(track({ artist: "   " }))).toBe("");
   });
 });
+
+it("never exposes drive or UNC directories as fallback song titles", () => {
+  for (const path of [String.raw`\\?\C:\Private\测试 #1.wav`, String.raw`\\?\UNC\music\private\测试 #1.wav`]) {
+    expect(songDisplayTitle(track({ path }))).toBe("测试 #1");
+  }
+});

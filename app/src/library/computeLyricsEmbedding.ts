@@ -22,7 +22,7 @@ export async function computeLyricsEmbedding(
   provider?: EmbeddingProvider | null,
 ): Promise<boolean> {
   const p = provider === undefined ? await createEmbeddingProvider() : provider;
-  if (!p) return false;
+  if (!p || p.grant?.aborted) return false;
   const lyrics = await lyricsExtract(path);
   if (!lyrics) return false;
   try {
@@ -36,9 +36,11 @@ export async function computeLyricsEmbedding(
       );
       return false;
     }
+    const lyricsHash = await sha256Hex16(lyrics);
+    if (p.grant?.aborted) return false;
     await upsert({
       trackId,
-      lyricsHash: await sha256Hex16(lyrics),
+      lyricsHash,
       modelId: p.modelId,
       dim: p.dim,
       embedding,

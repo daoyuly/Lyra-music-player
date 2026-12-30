@@ -4,6 +4,7 @@
 // One player at a time; cancel kills it so Enter-to-play doesn't talk over the song.
 
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 const ZHIPU_SECRET: &str = "provider.zhipu.apiKey";
+/// Sentinel error that routes a line to the macOS `say` fallback instead of
+/// being skipped. Covers both a missing key and a dead-but-present key.
+const FALLBACK_SAY: &str = "fallback to macOS say";
 const GLM_URL: &str = "https://open.bigmodel.cn/api/paas/v4/audio/speech";
 
 #[derive(Deserialize)]
@@ -19,9 +23,34 @@ pub struct TtsLine {
     pub text: String,
 }
 
+#[derive(Default)]
+struct Access {
+    permit: Option<u64>,
+    jobs: Vec<tokio::task::AbortHandle>,
+}
+
+impl Access {
+    fn invalidate(&mut self, generation: &AtomicU64, allowed: Option<bool>) {
+        let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        for job in self.jobs.drain(..) {
+            job.abort();
+        }
+        if let Some(allowed) = allowed {
+            self.permit = allowed.then_some(next);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn tts_set_allowed(state: tauri::State<'_, crate::AppState>, allowed: bool) -> u64 {
+    state.tts.set_allowed(allowed)
+}
+
 pub struct Tts {
+    access: Mutex<Access>,
     /// Bumped by cancel so a late GLM response cannot play over the song.
     generation: AtomicU64,
+    #[cfg(target_os = "macos")]
     child: Mutex<Option<Child>>,
     player: Arc<crate::audio::AudioPlayer>,
 }
@@ -29,14 +58,28 @@ pub struct Tts {
 impl Tts {
     pub fn new(player: Arc<crate::audio::AudioPlayer>) -> Self {
         Self {
+            access: Mutex::default(),
             generation: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
             child: Mutex::new(None),
             player,
         }
     }
 
+    /// A queued IPC from an earlier grant must stay invalid after re-enabling.
+    fn set_allowed(&self, allowed: bool) -> u64 {
+        let mut access = self.access.lock().unwrap();
+        self.cancel_locked(&mut access, Some(allowed));
+        access.permit.unwrap_or_default()
+    }
+
     pub fn cancel(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_locked(&mut self.access.lock().unwrap(), None);
+    }
+
+    fn cancel_locked(&self, access: &mut Access, allowed: Option<bool>) {
+        access.invalidate(&self.generation, allowed);
+        #[cfg(target_os = "macos")]
         self.kill_child();
         self.player.stop_speech();
     }
@@ -45,8 +88,14 @@ impl Tts {
         self.generation.load(Ordering::SeqCst) != generation
     }
 
-    pub async fn speak(self: Arc<Self>, lines: Vec<TtsLine>) -> Result<(), String> {
-        let generation = self.generation.load(Ordering::SeqCst);
+    pub async fn speak(self: Arc<Self>, lines: Vec<TtsLine>, permit: u64) -> Result<(), String> {
+        let generation = {
+            let access = self.access.lock().unwrap();
+            if access.permit != Some(permit) {
+                return Err("speech permission denied".into());
+            }
+            self.generation.load(Ordering::SeqCst)
+        };
         let key = tauri::async_runtime::spawn_blocking(|| crate::secrets::get_secret(ZHIPU_SECRET))
             .await
             .ok()
@@ -54,9 +103,14 @@ impl Tts {
             .flatten()
             .filter(|key| !key.trim().is_empty());
         if key.is_none() {
+            #[cfg(not(target_os = "macos"))]
+            return Err("未配置智谱语音密钥，将继续显示文字。".into());
+            #[cfg(target_os = "macos")]
             eprintln!("[lyra:tts] no zhipu key, using say");
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|err| format!("tts client: {err}"))?;
@@ -76,40 +130,57 @@ impl Tts {
         // appended to one sink, so the next sentence does not wait for a
         // new player to start.
         let mut speech_end = std::time::Instant::now();
-        let jobs: Vec<_> = queue
-            .iter()
-            .map(|(voice, text)| {
-                let key = key.clone()?;
-                let client = client.clone();
-                let voice = *voice;
-                let text = text.clone();
-                Some(tauri::async_runtime::spawn(async move {
-                    glm_wav(&client, &key, voice, &text).await
-                }))
-            })
-            .collect();
-
-        for (index, job) in jobs.into_iter().enumerate() {
+        let jobs: Vec<_> = {
+            let mut access = self.access.lock().unwrap();
             if self.stale(generation) {
-                self.player.stop_speech();
                 return Ok(());
             }
-            let (voice, text) = &queue[index];
+            access.jobs.retain(|job| !job.is_finished());
+            queue
+                .iter()
+                .map(|(voice, text)| {
+                    let key = key.clone()?;
+                    let client = client.clone();
+                    let voice = *voice;
+                    let text = text.clone();
+                    let owner = Arc::clone(&self);
+                    let job = tauri::async_runtime::spawn(async move {
+                        glm_wav(
+                            |omit| post_wav(&client, &key, voice, &text, omit),
+                            || owner.stale(generation),
+                        )
+                        .await
+                    });
+                    access.jobs.push(job.inner().abort_handle());
+                    Some(job)
+                })
+                .collect()
+        };
+
+        for (_index, job) in jobs.into_iter().enumerate() {
+            if self.stale(generation) {
+                return Ok(());
+            }
+
             let audio = match job {
                 Some(handle) => handle
                     .await
                     .map_err(|err| format!("glm join {err}"))
                     .and_then(|result| result),
-                None => Err("no zhipu key".into()),
+                None => Err(FALLBACK_SAY.into()),
             };
             if self.stale(generation) {
-                self.player.stop_speech();
                 return Ok(());
             }
             match audio {
                 Ok(bytes) => {
                     let bytes = trim_edge_silence(&bytes);
                     let duration = wav_duration(bytes.len(), &bytes);
+                    // Serialize the final stale check and enqueue with cancellation.
+                    let _access = self.access.lock().unwrap();
+                    if self.stale(generation) {
+                        return Ok(());
+                    }
                     if let Err(err) = self.player.enqueue_speech(&bytes) {
                         eprintln!("[lyra:tts] queue failed, keeping her voice by skipping: {err}");
                     } else {
@@ -121,9 +192,15 @@ impl Tts {
                     }
                 }
                 Err(err) => {
-                    if err == "no zhipu key" {
+                    if err == FALLBACK_SAY {
                         self.wait_speech(generation, speech_end).await;
-                        self.say_fallback(generation, voice, text).await?;
+                        #[cfg(target_os = "macos")]
+                        {
+                            let (voice, text) = &queue[_index];
+                            self.say_fallback(generation, voice, text).await?;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        return Err("智谱语音暂不可用，将继续显示文字。".into());
                     } else {
                         // Keep 锤锤. A system voice in the middle of her line
                         // is worse than skipping one sentence.
@@ -142,9 +219,6 @@ impl Tts {
             let deadline = speech_end + Duration::from_millis(200);
             while this.player.speech_busy() {
                 if this.stale(generation) || std::time::Instant::now() >= deadline {
-                    if this.stale(generation) {
-                        this.player.stop_speech();
-                    }
                     return;
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -153,6 +227,7 @@ impl Tts {
         .await;
     }
 
+    #[cfg(target_os = "macos")]
     async fn say_fallback(
         self: &Arc<Self>,
         generation: u64,
@@ -170,9 +245,10 @@ impl Tts {
             .map_err(|err| err.to_string())?
     }
 
+    #[cfg(target_os = "macos")]
     fn say(&self, generation: u64, voice: &str, text: &str) -> Result<(), String> {
         let path = temp_audio("aiff");
-        let spawned = Command::new("say")
+        let spawned = Command::new("/usr/bin/say")
             .arg("-v")
             .arg(voice)
             .arg("-o")
@@ -200,9 +276,10 @@ impl Tts {
         played
     }
 
+    #[cfg(target_os = "macos")]
     fn play_path(&self, generation: u64, path: &std::path::Path) -> Result<(), String> {
         let gain = afplay_gain(self.player.get_volume());
-        let spawned = Command::new("afplay")
+        let spawned = Command::new("/usr/bin/afplay")
             .arg("-v")
             .arg(format!("{gain:.3}"))
             .arg(path)
@@ -217,6 +294,7 @@ impl Tts {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn run_child(&self, generation: u64, mut child: Child) -> Result<(), String> {
         {
             let mut guard = self.child.lock().unwrap();
@@ -228,11 +306,10 @@ impl Tts {
             *guard = Some(child);
         }
         loop {
+            let mut guard = self.child.lock().unwrap();
             if self.stale(generation) {
-                self.kill_child();
                 return Ok(());
             }
-            let mut guard = self.child.lock().unwrap();
             let Some(child) = guard.as_mut() else {
                 return Ok(());
             };
@@ -256,6 +333,7 @@ impl Tts {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn kill_child(&self) {
         let mut guard = self.child.lock().unwrap();
         if let Some(mut child) = guard.take() {
@@ -277,6 +355,7 @@ fn glm_voice(voice: &str) -> &'static str {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn say_voice(voice: &str) -> &'static str {
     match voice {
         "xiaochen" => "Reed (中文（中国大陆）)",
@@ -286,10 +365,12 @@ fn say_voice(voice: &str) -> &'static str {
 
 /// `afplay -v` accepts 0..=1. Song volume uses the same number up to 1,
 /// and anything above that (the player allows 1.5) stays at full speech gain.
+#[cfg(any(target_os = "macos", test))]
 fn afplay_gain(song_volume: f32) -> f32 {
     song_volume.clamp(0.0, 1.0)
 }
 
+#[cfg(target_os = "macos")]
 fn temp_audio(ext: &str) -> std::path::PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!(
@@ -304,11 +385,9 @@ fn retryable(status: u16) -> bool {
     status == 0 || status == 408 || status == 429 || (500..600).contains(&status)
 }
 
-async fn glm_wav(
-    client: &reqwest::Client,
-    key: &str,
-    voice: &str,
-    text: &str,
+async fn glm_wav<F: std::future::Future<Output = Result<Vec<u8>, (u16, String)>>>(
+    request: impl Fn(bool) -> F,
+    stale: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
     let mut omit_watermark = false;
     let mut last = String::from("glm failed");
@@ -316,8 +395,22 @@ async fn glm_wav(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
         }
-        match post_wav(client, key, voice, text, omit_watermark).await {
+        if stale() {
+            return Err("speech cancelled".into());
+        }
+        let response = request(omit_watermark).await;
+        if stale() {
+            return Err("speech cancelled".into());
+        }
+        match response {
             Ok(bytes) => return Ok(bytes),
+            // 1113 = no balance / no resource pack (e.g. coding-plan-only
+            // accounts, whose quota never covers /audio/speech). Retrying
+            // cannot fix this — drop to the `say` fallback immediately.
+            Err((_, message)) if message.contains("\"1113\"") => {
+                eprintln!("[lyra:tts] glm quota exhausted: {message}");
+                return Err(FALLBACK_SAY.into());
+            }
             Err((400, message)) if !omit_watermark => {
                 eprintln!("[lyra:tts] retry without watermark: {message}");
                 omit_watermark = true;
@@ -399,7 +492,8 @@ fn trim_edge_silence(wav: &[u8]) -> Vec<u8> {
     for index in 0..frames {
         let base = index * frame;
         let loud = (0..channels as usize).any(|channel| {
-            let sample = i16::from_le_bytes([data[base + channel * 2], data[base + channel * 2 + 1]]);
+            let sample =
+                i16::from_le_bytes([data[base + channel * 2], data[base + channel * 2 + 1]]);
             sample.unsigned_abs() > 2500
         });
         if loud {
@@ -479,6 +573,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn revoke_aborts_synthesis_and_rotates_permits() {
+        tauri::async_runtime::block_on(async {
+            let mut access = Access::default();
+            let generation = AtomicU64::new(0);
+            assert_eq!(access.permit, None);
+            access.invalidate(&generation, Some(true));
+            let first = access.permit.unwrap();
+            access.invalidate(&generation, None); // normal playback cancellation
+            assert_eq!(access.permit, Some(first));
+            let job = tauri::async_runtime::spawn(std::future::pending::<()>());
+            access.jobs.push(job.inner().abort_handle());
+            access.invalidate(&generation, Some(false));
+            assert_eq!(access.permit, None);
+            assert!(job.await.is_err());
+            access.invalidate(&generation, Some(true));
+            assert_ne!(access.permit.unwrap(), first);
+        });
+    }
+
+    #[test]
+    fn stale_synthesis_cannot_send_retry_or_deliver_audio() {
+        tauri::async_runtime::block_on(async {
+            for response in [Ok(vec![1]), Err((429, "try later".into()))] {
+                let calls = std::cell::Cell::new(0);
+                let result = glm_wav(
+                    |_| {
+                        calls.set(calls.get() + 1);
+                        std::future::ready(response.clone())
+                    },
+                    || calls.get() > 0,
+                )
+                .await;
+                assert_eq!(calls.get(), 1);
+                assert_eq!(result.unwrap_err(), "speech cancelled");
+            }
+            let denied = glm_wav(|_| std::future::ready(Ok(vec![1])), || true).await;
+            assert!(denied.is_err());
+        });
+    }
+
+    #[test]
     fn a_dropped_request_is_retried_and_a_bad_voice_is_not() {
         assert!(retryable(0));
         assert!(retryable(429));
@@ -509,9 +644,18 @@ mod tests {
         let mut samples = vec![0i16; 200];
         samples.extend(std::iter::repeat(8_000).take(20));
         samples.extend(std::iter::repeat(0).take(200));
-        let wav = pcm16_wav(1_000, 1, &samples.iter().flat_map(|sample| sample.to_le_bytes()).collect::<Vec<_>>());
+        let wav = pcm16_wav(
+            1_000,
+            1,
+            &samples
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
         let trimmed = trim_edge_silence(&wav);
         assert!(trimmed.len() < wav.len());
-        assert!(trimmed.windows(2).any(|pair| i16::from_le_bytes([pair[0], pair[1]]) == 8_000));
+        assert!(trimmed
+            .windows(2)
+            .any(|pair| i16::from_le_bytes([pair[0], pair[1]]) == 8_000));
     }
 }

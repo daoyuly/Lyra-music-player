@@ -102,3 +102,178 @@ button {
 .lyra-self-breath {
   animation: lyra-self-breath 3.2s ease-in-out infinite alternate;
 }
+
+.library-welcome {
+  margin: auto;
+  max-width: 32rem;
+  border-radius: 24px;
+  background: rgba(255,255,255,.66);
+  max-height: 100vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 36px 24px;
+  text-align: center;
+  color: #26332f;
+}
+.library-wordmark {
+  font: italic 40px var(--lyra-note-family);
+}
+.library-welcome h1 {
+  margin: 36px 0 0;
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: .05em;
+}
+.library-welcome p {
+  line-height: 1.65;
+  color: #485550;
+}
+.library-welcome button, .library-banner button, .library-recover {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 8px 12px;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.library-welcome .library-choose, .library-recover {
+  margin-top: 16px;
+  background: #263b34;
+  color: #fff;
+  border-radius: 24px;
+  padding: 12px 26px;
+  text-decoration: none;
+}
+.library-welcome button:disabled { opacity: .6; cursor: wait; }
+.library-welcome p[role="status"], .library-banner { font-size: 13px; }
+.library-banner, .library-recover {
+  position: fixed;
+  z-index: 50;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100vw - 48px);
+  text-align: center;
+}
+.library-banner {
+  top: 36px;
+  max-height: 20vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 4px 6px 4px 18px;
+  background: rgba(255,255,255,.93);
+  color: #263b34;
+  border-radius: 20px;
+  box-shadow: var(--lyra-cover-shadow);
+}
+.library-recover { bottom: 18px; font-size: 14px; }
+
+/* The WebView2 player keeps all controls visible across window sizes. */
+:root:has(.win-ambient) {
+  --lyra-song-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --lyra-note-family: var(--lyra-song-family);
+  --lyra-input-radius: 12px;
+  --lyra-input-max-width: 100%;
+  --lyra-color-song-info: #183c34;
+  --lyra-color-placeholder: #546b65;
+  --lyra-color-input-bg: #ffffffeb;
+}
+
+.win-ambient {
+  isolation: isolate;
+  position: relative;
+  height: 100vh;
+  align-items: center;
+  padding: clamp(16px, 4vh, 46px) clamp(18px, 4vw, 48px);
+}
+.win-ambient .library-welcome {
+  max-height: 100%;
+  background: #fffffff2;
+}
+.win-ambient .library-banner { top: 86px; }
+.win-player {
+  position: relative;
+  max-width: 780px;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  justify-items: center;
+  gap: clamp(14px, 3vh, 28px);
+  color: #173931;
+  background: linear-gradient(165deg, #fffffff0, #e9f5f1c7);
+  border: 1px solid #ffffffa6;
+  border-radius: 24px;
+  padding: clamp(18px, 3.6vh, 36px);
+  box-shadow: 0 12px 56px #15251e12;
+}
+.win-player header, .win-player nav, .win-controls, .win-player button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.win-player header {
+  width: 100%;
+  justify-content: space-between;
+  border-bottom: 1px solid #183c341f;
+  padding-bottom: 12px;
+}
+.win-player strong { font-size: 23px; letter-spacing: .025em; font-weight: 600; }
+.win-player button {
+  padding: 9px 16px;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+  font-size: 14px;
+  line-height: 1.35;
+  color: inherit;
+  justify-content: center;
+}
+.win-player button:hover:enabled { background: #153e3410; }
+.win-player button:disabled { opacity: .45; cursor: default; }
+.win-player .win-play {
+  background: #175947;
+  color: white;
+  padding: 13px 24px;
+  min-width: 126px;
+  border-radius: 28px;
+}
+.win-player .win-play:hover:enabled { background: #114233; }
+.win-controls { gap: clamp(8px, 3vw, 22px); }
+.win-controls button { min-width: 84px; }
+.win-now {
+  max-width: 100%;
+  max-height: 100%;
+  align-self: center;
+  padding: 8px;
+  text-align: center;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.win-status { font-size: 13px; letter-spacing: .14em; color: #376558; }
+.win-now h1 {
+  font-weight: 600;
+  font-size: clamp(24px, 4.2vw, 38px);
+  line-height: 1.32;
+  margin: 12px 0 0;
+}
+.win-artist { margin: 6px 0 0; }
+.win-note {
+  margin: 20px auto 0;
+  max-width: 34em;
+  font-size: 15px;
+  line-height: 1.7;
+  white-space: pre-line;
+  color: #37544c;
+}
+.win-now button { margin: 10px auto 0; text-decoration: underline; }
+:root:has(.win-ambient) :is(button, textarea, input, select, summary):focus-visible {
+  outline: 2px solid #318771 !important;
+  outline-offset: 2px;
+}
+@media (max-height: 640px) {
+  .win-ambient { padding: 14px; }
+  .win-player { gap: 12px; padding: 18px; }
+  .win-player header { padding-bottom: 8px; }
+}

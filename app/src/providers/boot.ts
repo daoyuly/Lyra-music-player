@@ -1,3 +1,4 @@
+import { guardProvider } from "../privacy/guardProvider";
 import type { ProviderId } from "../types";
 import { getSecret, SECRET_KEYS } from "../settings/secrets";
 import { AnthropicProvider } from "./anthropic";
@@ -26,19 +27,19 @@ const SPECS: ProviderSpec[] = [
     id: "anthropic",
     keyName: SECRET_KEYS.anthropicApiKey,
     build: (apiKey) =>
-      registry.register(withUsageLogging(new AnthropicProvider({ apiKey }))),
+      registry.register(withUsageLogging(guardProvider(new AnthropicProvider({ apiKey })))),
   },
   {
     id: "deepseek",
     keyName: SECRET_KEYS.deepseekApiKey,
     build: (apiKey) =>
-      registry.register(withUsageLogging(new DeepSeekProvider({ apiKey }))),
+      registry.register(withUsageLogging(guardProvider(new DeepSeekProvider({ apiKey })))),
   },
   {
     id: "zhipu",
     keyName: SECRET_KEYS.zhipuApiKey,
     build: (apiKey) =>
-      registry.register(withUsageLogging(new ZhipuProvider({ apiKey }))),
+      registry.register(withUsageLogging(guardProvider(new ZhipuProvider({ apiKey })))),
   },
 ];
 
@@ -78,7 +79,7 @@ export async function bootProviders(): Promise<BootReport> {
     if (ollamaEnabled === "true") {
       const endpoint = (await getSecret(SECRET_KEYS.ollamaEndpoint)) ?? DEFAULT_OLLAMA_ENDPOINT;
       const model = (await getSecret(SECRET_KEYS.ollamaModel)) ?? DEFAULT_OLLAMA_MODEL;
-      registry.register(withUsageLogging(new OllamaProvider({ endpoint, model })));
+      registry.register(withUsageLogging(guardProvider(new OllamaProvider({ endpoint, model }))));
       registered.push("local-ollama");
     } else {
       skipped.push({ id: "local-ollama", reason: "no-key" });

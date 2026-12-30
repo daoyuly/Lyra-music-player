@@ -12,6 +12,8 @@ import type { TargetProfile } from "./types";
 import { padToBpm } from "./padToBpm";
 import { assessCandidateScene } from "../library/candidateScene";
 import { normalizeScenes } from "../library/sceneTaxonomy";
+import { songDisplayTitle } from "../library/display";
+import { getRelevantFacts } from "../memory/context";
 import type { RankedCandidate } from "../turn/recommendationPolicy";
 
 export type LibraryRepoLike = { listAll(): Promise<LibraryTrack[]> };
@@ -56,13 +58,73 @@ function tokenize(target: string): string[] {
 }
 
 function keywordScore(track: LibraryTrack, tokens: string[]): number {
-  const hay = [track.title, track.artist, track.album]
+  // Use an untagged file's name as a local search hint only. A hyphen does
+  // not reliably identify the performer, and directory names are private.
+  const filename = track.origin === "local" && (!track.title?.trim() || !track.artist?.trim())
+    ? songDisplayTitle({ path: track.path }) : "";
+  const hay = [track.title, track.artist, track.album, filename]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
   let score = 0;
   for (const t of tokens) if (hay.includes(t)) score++;
   return score;
+}
+
+// Keep the rest of the catalog eligible for cooldown and scene fallback.
+// A two-point gap is well outside the policy's 0.12-wide random draw band.
+export function namedRequest(target: string, intent?: ActiveIntent) {
+  const normalize = (s: string) => s.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+  const text = normalize(target);
+  if (!text || NEGATIVE_PREFERENCE.test(text)) return undefined;
+  const named = text.match(/《([^》]+)》/)?.[1]?.trim();
+  const request = text.replace(/^(?:请|麻烦)?(?:帮我|给我|我)?(?:想听|播放|听听|听|放|来|play\s+)?(?:一首|首|点)?\s*/u, "")
+    .replace(/(?:的歌(?:曲)?|的音乐|吧|[!?。])+$/u, "").trim();
+  const artists = intent?.constraints.artists?.map(normalize);
+  return (track: LibraryTrack): number => {
+    const artist = normalize(track.artist ?? "");
+    const title = normalize(track.title ?? "");
+    const credits = new Set([artist, title]);
+    if ((!artist || !title) && track.origin === "local") {
+      // Untagged exports often look like "0457-Coldplay - Magic.mp3".
+      const filename = normalize(songDisplayTitle({ path: track.path }));
+      for (const part of filename.replace(/^\d+[.、_ -]+/u, "").split(/\s*[-–—]\s*/u)) credits.add(part);
+    }
+    let strength = 0;
+    for (const value of credits) {
+      if (!value) continue;
+      if (value === named || value === request || value === text || (value === artist && artists?.includes(value))) strength += 2;
+      else if (value.length >= 2 && (request.endsWith("的" + value) || request.startsWith(value + "的"))) strength++;
+    }
+    return 2 * strength;
+  };
+}
+
+/** RMS energy often occupies only a small part of [0, 1]. Match arousal
+ * against the empirical distribution of eligible recordings instead. */
+function energyPercentiles(tracks: LibraryTrack[], features: Map<string, LibraryFeatures>) {
+  const seen = new Set<string>();
+  const values: number[] = [];
+  for (const track of tracks) {
+    const feature = features.get(track.id);
+    if (feature?.energy == null || !Number.isFinite(feature.energy) ||
+        feature.acoustics?.coverage === "missing") continue;
+    if (track.content_hash) {
+      if (seen.has(track.content_hash)) continue;
+      seen.add(track.content_hash);
+    }
+    values.push(feature.energy);
+  }
+  values.sort((a, b) => a - b);
+  const percentiles = new Map<number, number>();
+  // Ties share the midpoint of their rank interval, including a flat library.
+  for (let i = 0; i < values.length;) {
+    let end = i + 1;
+    while (end < values.length && values[end] === values[i]) end++;
+    percentiles.set(values[i], (i + end) / (2 * values.length));
+    i = end;
+  }
+  return percentiles;
 }
 
 function normaliseKeyword(score: number, maxHits: number): number {
@@ -161,6 +223,28 @@ function matchesHardLanguage(
   return languages.includes(profile.language);
 }
 
+// Match locally so preferences never become part of the embedding request.
+// A single bounded bonus keeps ties inside the recommendation policy's score band.
+const NEGATIVE_PREFERENCE = /不(?:太|再|怎么|想|要|爱)?(?:喜欢|爱|想|要|听|放|播|喜)|别放|别播|别来|讨厌|厌恶|避免|排斥|反感|拒绝|少听|跳过|避开|排除|除了|\b(?:avoid|dislike|no|not|without|skip)\b/i;
+
+function preferenceScorer(target: string) {
+  if (NEGATIVE_PREFERENCE.test(target)) return undefined;
+  const preferences = getRelevantFacts(target)
+    .filter(f => !NEGATIVE_PREFERENCE.test(f.conclusion))
+    .map(f => ({ text: f.conclusion.normalize("NFKC").toLowerCase(), confidence: Math.min(1, f.confidence) }));
+  return (track: LibraryTrack, profile?: TrackProfile): number => {
+    if (!preferences.length) return 0;
+    const terms = [track.artist, track.title, ...(profile?.genres ?? []), ...(profile?.mood ?? [])]
+      .map(term => term?.normalize("NFKC").toLowerCase().trim() ?? "")
+      .filter(term => term.length >= 2);
+    let best = 0;
+    for (const { text, confidence } of preferences) {
+      if (terms.some(term => text.includes(term))) best = Math.max(best, confidence);
+    }
+    return best * 0.08;
+  };
+}
+
 export class LibraryAgent {
   private repo: LibraryRepoLike;
   private features: FeaturesRepoLike;
@@ -211,6 +295,19 @@ export class LibraryAgent {
     return ranked.slice(0, limit);
   }
 
+  /** Playback fast path: no provider resolution, remote embedding, or lyric vectors. */
+  async rankLocalCandidates(
+    target: TargetProfile,
+    currentPAD: PAD,
+    limit = Infinity,
+    excludeIds?: ReadonlySet<string>,
+    intent?: ActiveIntent,
+    rankBy: PrefilterRank = "blended",
+  ): Promise<RankedCandidate[]> {
+    const ranked = await this.rank(target, currentPAD, excludeIds, intent, rankBy, true, true);
+    return ranked.slice(0, limit);
+  }
+
   private async rank(
     target: TargetProfile,
     currentPAD: PAD,
@@ -218,6 +315,7 @@ export class LibraryAgent {
     intent: ActiveIntent | undefined,
     rankBy: PrefilterRank,
     recommendation: boolean,
+    localOnly = false,
   ): Promise<RankedCandidate[]> {
     const tokens = tokenize(target);
     const allRaw = await this.repo.listAll();
@@ -248,16 +346,17 @@ export class LibraryAgent {
     if (recommendation) all = all.filter(isAllowedId);
     if (all.length === 0) return [];
 
-    const provider = await this.makeProvider().catch(() => null);
+    const provider = localOnly ? null : await this.makeProvider().catch(() => null);
     const scoredIds = all.map((t) => t.id);
     const [featuresByTrack, lyricsByTrack, targetVec] = await Promise.all([
       this.features.getBatch(scoredIds).catch(() => new Map<string, LibraryFeatures>()),
-      this.lyrics.getBatch(scoredIds).catch(() => new Map<string, LyricsEmbedding>()),
+      localOnly ? new Map<string, LyricsEmbedding>() : this.lyrics.getBatch(scoredIds).catch(() => new Map<string, LyricsEmbedding>()),
       provider
         ? provider.embed(target).catch(() => null)
         : Promise.resolve(null),
     ]);
 
+    const named = localOnly && rankBy === "blended" ? namedRequest(target, intent) : undefined;
     const rawKeyword = all.map((t) => keywordScore(t, tokens));
     const maxHits = rawKeyword.reduce((max, hits) => Math.max(max, hits), 0);
     const anyKeyword = maxHits > 0;
@@ -290,13 +389,17 @@ export class LibraryAgent {
     }
 
     const requestedScenes = recommendation ? normalizeScenes(intent?.constraints.scenes) : [];
+    const preference = recommendation ? preferenceScorer(target) : undefined;
+    const energyRanks = recommendation && (localOnly || rankBy === "intent-emotion")
+      ? energyPercentiles(all, featuresByTrack) : undefined;
     const scored = all.map((t, i): RankedCandidate => {
       const scores: Partial<Record<SignalKey, number>> = {};
       if (anyKeyword) scores.kw = normaliseKeyword(rawKeyword[i], maxHits);
       const feats = featuresByTrack.get(t.id);
-      if (recommendation && feats?.energy != null && feats.acoustics?.coverage !== "missing") {
+      if (recommendation && feats?.energy != null && Number.isFinite(feats.energy) && feats.acoustics?.coverage !== "missing") {
         // `valence` in existing rows is spectral brightness, not perceived pleasure.
-        scores.pad = 1 - Math.abs((currentPAD.a + 1) / 2 - feats.energy);
+        const energy = energyRanks?.get(feats.energy) ?? feats.energy;
+        scores.pad = 1 - Math.abs((currentPAD.a + 1) / 2 - energy);
       } else if (!recommendation && feats && (feats.energy !== null || feats.valence !== null)) {
         scores.pad = 1 - padDistance(currentPAD, feats);
       }
@@ -313,6 +416,7 @@ export class LibraryAgent {
         scores.sem = 1 - cosineDistance(targetVec, lyrEmb.embedding);
       }
       const profile = profilesByTrack.get(t.id);
+      const memoryBonus = preference?.(t, profile) ?? 0;
       const scene = assessCandidateScene(requestedScenes, profile, feats);
       const boost = intentMatchBoost(profile, intent, !recommendation);
       if (rankBy === "intent-emotion") {
@@ -323,10 +427,10 @@ export class LibraryAgent {
           ...(scores.bpm !== undefined ? { bpm: scores.bpm } : {}),
         });
         const intentAxis = intent ? (boost / INTENT_BOOST_MAX) * INTENT_AXIS : 0;
-        return { track: t, score: intentAxis + emotion + tie * INTENT_EMOTION_TIE, ...scene };
+        return { track: t, score: intentAxis + emotion + memoryBonus + tie * INTENT_EMOTION_TIE, ...scene };
       }
       const base = combineWeighted(scores);
-      return { track: t, score: base + boost, ...scene };
+      return { track: t, score: base + boost + memoryBonus + (named?.(t) ?? 0), ...scene };
     });
 
     scored.sort((a, b) => b.score - a.score);

@@ -1,0 +1,2 @@
+# SQLx records the checksum of the exact migration bytes on each OS.
+app/src-tauri/migrations/*.sql text eol=lf

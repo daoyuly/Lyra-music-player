@@ -43,3 +43,18 @@ describe("db/client", () => {
     expect(loadMock.mock.calls.length).toBe(callsBefore + 1);
   });
 });
+
+it("shares the first load and refuses a connection missing the current schema", async () => {
+  invalidateDb();
+  loadMock.mockReset();
+  const select = vi.fn().mockRejectedValueOnce(new Error("no such column: t.content_hash"))
+    .mockResolvedValueOnce([]);
+  loadMock.mockResolvedValue({ select });
+  const first = getDb();
+  expect(getDb()).toBe(first);
+  await expect(first).rejects.toThrow("no such column");
+  expect(loadMock).toHaveBeenCalledTimes(1);
+  await expect(getDb()).resolves.toEqual({ select });
+  expect(loadMock).toHaveBeenCalledTimes(2);
+  invalidateDb();
+});

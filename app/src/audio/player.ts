@@ -74,3 +74,8 @@ export async function onSongComplete(
 ): Promise<UnlistenFn> {
   return await listen<number>("audio-complete", (event) => cb(event.payload));
 }
+
+/** Monotonic rendered media time. No wall-clock extrapolation across sleep. */
+export function readPlaybackProgress(): Promise<{ id: number; ms: number } | null> {
+  return invoke("audio_progress");
+}

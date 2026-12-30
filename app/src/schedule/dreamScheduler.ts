@@ -20,6 +20,7 @@ export type DreamSchedulerConfig = {
   /** Minutes of inactivity before idle trigger fires; 0 = disabled */
   idleMinutes: number;
   runReflect: () => Promise<void>;
+  canRun?: (task: "reflect" | "weekly") => boolean;
   /** Sprint weekly: fires on Sunday. Independent error boundary — a
    *  runWeekly throw does not affect reflect state. */
   runWeekly?: () => Promise<void>;
@@ -227,7 +228,7 @@ export class DreamScheduler {
 
   private async _checkWeekly(now: Date): Promise<void> {
     const runWeekly = this._config.runWeekly;
-    if (!runWeekly) return;
+    if (!runWeekly || this._config.canRun?.("weekly") === false) return;
     if (now.getDay() !== 0) return; // 0 = Sunday
 
     // Weekly time defaults to dailyTime when not set (backwards compatible).
@@ -277,7 +278,7 @@ export class DreamScheduler {
 
     // Weekly catch-up (only on Sundays)
     const runWeekly = this._config.runWeekly;
-    if (runWeekly && now.getDay() === 0) {
+    if (runWeekly && now.getDay() === 0 && this._config.canRun?.("weekly") !== false) {
       const raw = this._config.weeklyTimeHHMM ?? this._config.dailyTimeHHMM;
       const parsed = parseHHMM(raw);
       if (
@@ -320,7 +321,7 @@ export class DreamScheduler {
    * state is updated even if something else calls tick concurrently.
    */
   private async _runReflect(onSuccess: () => void): Promise<void> {
-    if (this._running) return;
+    if (this._running || this._config.canRun?.("reflect") === false) return;
     this._running = true;
     try {
       await this._config.runReflect();

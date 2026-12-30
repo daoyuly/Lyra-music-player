@@ -1,3 +1,4 @@
+import { ConsentError } from "../privacy/consent";
 import type { ModelProvider, ChatMessage } from "../types";
 import { parseLooseJson } from "../lib/parseLooseJson";
 import { writeTrace } from "../reasoning/writeTrace";
@@ -48,7 +49,8 @@ export class WeeklyAgent {
           duration_ms: Math.round(performance.now() - t0),
         });
         return { letter: parsed, fallback: false };
-      } catch {
+      } catch (error) {
+        if (error instanceof ConsentError) throw error;
         // fall through to retry
       }
     }

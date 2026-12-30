@@ -132,3 +132,14 @@ describe("runWeekly (integration)", () => {
     expect(out.html_path).toBe("/custom/2026-07-02_to_2026-07-09.html");
   });
 });
+
+it("does not persist a weekly letter revoked while resolving its directory", async () => {
+  const grant = new AbortController();
+  const t = mkDeps({ appDataDir: async () => {
+    grant.abort();
+    return "/app-data";
+  } });
+  await expect(runWeekly({ now, deps: t.deps, grant: grant.signal })).rejects.toMatchObject({ name: "AbortError" });
+  expect(t.writeHtml).not.toHaveBeenCalled();
+  expect(t.rows).toHaveLength(0);
+});

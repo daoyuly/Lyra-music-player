@@ -23,6 +23,8 @@ export type LyraErrorCode =
   | "E_NO_PROVIDER"
   | "E_LIBRARY_EMPTY"
   | "E_PARSE"
+  | "E_DB_SCHEMA"
+  | "E_DATABASE"
   | "E_UNKNOWN";
 
 /** Flatten an unknown thrown value into name/message/stack/cause. */
@@ -60,6 +62,8 @@ export function isOpaqueNetworkError(message: string): boolean {
 
 export function classifyError(err: unknown): LyraErrorCode {
   const msg = formatErrorDetail(err).message;
+  if (/no such (column|table)|has no column named|migration .*modified|migration .*missing/i.test(msg)) return "E_DB_SCHEMA";
+  if (/error returned from database|database is locked/i.test(msg)) return "E_DATABASE";
   if (isOpaqueNetworkError(msg)) return "E_LLM_NETWORK";
   if (/unreachable at /i.test(msg)) return "E_LLM_UNREACHABLE";
   if (
@@ -81,6 +85,10 @@ export function classifyError(err: unknown): LyraErrorCode {
 export function userFacingErrorMessage(err: unknown): string {
   const code = classifyError(err);
   const { message } = formatErrorDetail(err);
+  if (code === "E_DB_SCHEMA") {
+    return `[${code}] 曲库数据库升级未完成，请完全退出并重新启动 Lyra。
+${message}`;
+  }
   if (code === "E_LLM_NETWORK") {
     return (
       `[${code}] Load failed — LLM 网络请求失败` +

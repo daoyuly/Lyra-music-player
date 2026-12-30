@@ -1,6 +1,9 @@
+import { isWindows } from "../lib/platform";
 import { useEffect, useRef, useState } from "react";
 import { pausePlayback, resumePlayback } from "../audio/player";
 import { AmbientBackground } from "./AmbientBackground";
+import { WindowsPlayer } from "./WindowsPlayer";
+import { VizHost } from "../viz/VizHost";
 import { InputBox } from "./InputBox";
 import { bindGlobalKeys } from "./keyboard";
 import { parseSlashCommand } from "./slashCommand";
@@ -23,13 +26,13 @@ const ZERO_PAD: PAD = { p: 0, a: 0, d: 0 };
 function reloadNoteText(p: ReloadProgress): string {
   switch (p.kind) {
     case "starting": return "我正在准备重新加载曲库…";
-    case "clearing": return "我把旧曲目记录清了…";
+    case "empty": return "没有扫描到音乐，已保留原曲库。请检查目录后重试。";
     case "scanning": return "我在扫描曲库,请稍等…";
     case "done": {
-      const pruneTail = p.pruned > 0 ? ` · 清 ${p.pruned} 行` : "";
-      return `曲库重新加载完成:${p.imported} 首${pruneTail}`;
+      const pruneTail = p.pruned > 0 ? `，移除 ${p.pruned} 条失效记录` : "";
+      return `扫描完成，新增 ${p.imported} 首${pruneTail}`;
     }
-    case "no-root": return "还没设置曲库路径 — /settings 里填一下";
+    case "no-root": return "请在设置里选择音乐文件夹";
     case "failed": return `重新加载失败:${p.message}`;
   }
 }
@@ -89,10 +92,9 @@ function LiveHomeView({
   };
 
   const handleReload = async () => {
-    await reloadLibrary((p) => {
-      if (p.kind === "clearing") orchestrator.invalidateLibraryRanking();
-      setReloadStatus(reloadNoteText(p));
-    });
+    // libraryContentRevision refreshes the next ranking without cancelling
+    // a request or automatic continuation already starting its audio.
+    await reloadLibrary(p => setReloadStatus(reloadNoteText(p)));
     // Leave the terminal status visible briefly, then let the normal
     // SmallNote text take over again.
     setTimeout(() => setReloadStatus(null), 5000);
@@ -134,13 +136,27 @@ function LiveHomeView({
     }
   }, [state.kind]);
 
+  // Checkpoint rendered frames even without keyboard input. A closed Tauri
+  // window lives in the tray, so hiding it must not end the session.
+  const playingTurnId = state.kind === "playing" ? state.turn.id : null;
+  useEffect(() => {
+    if (!playingTurnId) return;
+    const sample = () => { void orchestrator.checkpointListening?.(); };
+    const timer = setInterval(sample, 5000);
+    window.addEventListener("pagehide", sample);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("pagehide", sample);
+    };
+  }, [orchestrator, playingTurnId]);
+
   // Track pause locally so Space can toggle without an extra IPC round-trip.
   // Reset whenever the playing song changes — a fresh track always starts
   // unpaused on the Rust side (play_file zeroes the pause bookkeeping).
   const [isPausedLocal, setIsPausedLocal] = useState(false);
   useEffect(() => {
     setIsPausedLocal(false);
-  }, [playingSongId]);
+  }, [playingTurnId]);
 
   // Ref pattern so the keydown binding doesn't rebind on every state tick.
   const togglePlaybackRef = useRef<() => void>(() => {});
@@ -153,7 +169,7 @@ function LiveHomeView({
       );
     } else {
       setIsPausedLocal(true);
-      void pausePlayback().catch((e) =>
+      void pausePlayback().then(() => orchestrator.checkpointListening?.()).catch((e) =>
         console.warn("[lyra] pausePlayback failed:", e),
       );
     }
@@ -241,6 +257,22 @@ function LiveHomeView({
   const sentence =
     surface !== "room" && isSparseIdle ? (reloadStatus ?? "Lyra 在听") : noteText;
 
+  if (isWindows()) {
+    return (
+      <AmbientBackground pad={pad}>
+        <VizHost spec={songViz.spec} status={songViz.status} playing={state.kind === "playing" && !isPausedLocal} />
+        <WindowsPlayer
+          mode={state.kind} title={title} artist={artist} note={noteText}
+          paused={isPausedLocal} inShow={orchestrator.isInShow?.() ?? false}
+          onToggle={() => togglePlaybackRef.current()}
+          onSubmit={submit}
+          onLibrary={() => onOpenDataExplorer("library")}
+          onSettings={onOpenSettings} onHelp={onOpenHelp}
+        />
+      </AmbientBackground>
+    );
+  }
+
   if (surface === "room" && isSparseIdle) {
     return (
       <AmbientBackground pad={pad}>
@@ -280,6 +312,9 @@ function LiveHomeView({
   // Background: local SceneSpec → main-document Canvas2D (no iframe / WebGL).
   return (
     <AmbientBackground pad={pad}>
+      {state.kind === "error" && state.message.includes("重新选择目录") && (
+        <button className="library-recover" onClick={onOpenSettings}>在设置中重新选择音乐文件夹</button>
+      )}
       <A2uiSurface
         surfaceId={surface}
         samples={padSamples}
@@ -383,7 +418,7 @@ function ColdBootView({ onOpenSettings }: { onOpenSettings: () => void }) {
         >
           Lyra needs an API key to talk.{" "}
           <span style={{ textDecoration: "underline" }}>
-            Cmd+= to open Settings.
+            {isWindows() ? "Ctrl+=" : "Cmd+="} to open Settings.
           </span>
         </p>
         <p

@@ -1,14 +1,14 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { setAllowed } from "./privacy/consent";
+import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, act } from "@testing-library/react";
 import App from "./App";
 
-vi.mock("./providers/boot", () => ({
-  bootProviders: vi.fn(() => Promise.resolve({ registered: [], skipped: [] })),
-}));
-
-// createDefaultOrchestrator returns null → cold-boot state
-vi.mock("./turn/createOrchestrator", () => ({
-  createDefaultOrchestrator: vi.fn(() => null),
+// Start the real default orchestrator with no secrets and an isolated local DB.
+let existing = false;
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("./db/client", () => ({
+  getDb: async () => ({ select: async (sql: string) => existing && sql.includes("SELECT 1 FROM library_tracks") ? [{ found: 1 }] : [], execute: async () => ({ rowsAffected: 0 }) }),
 }));
 
 vi.mock("./reflect/trigger", () => ({
@@ -22,8 +22,11 @@ vi.mock("./memory/fileIO", () => ({
 import { reflectNow } from "./reflect/trigger";
 
 beforeEach(() => {
+  existing = false;
   (reflectNow as ReturnType<typeof vi.fn>).mockReset();
 });
+
+afterEach(async () => { await setAllowed("reflect", false); });
 
 describe("App", () => {
   it("renders the ambient surface", async () => {
@@ -33,18 +36,19 @@ describe("App", () => {
     expect(screen.getByTestId("ambient-surface")).toBeInTheDocument();
   });
 
-  it("renders Lyra hero title in cold-boot state", async () => {
-    await act(async () => {
-      render(<App />);
-    });
-    expect(screen.getByText("Lyra")).toBeInTheDocument();
+  it("starts with the folder chooser for a first-time listener", async () => {
+    render(<App />);
+    expect(screen.getByText("正在打开曲库…")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "选择音乐文件夹" })).toBeEnabled();
+    expect(screen.queryByTestId("lyra-input")).toBeNull();
+    expect(screen.queryByTestId("cold-boot-hint")).toBeNull();
   });
 
-  it("shows cold-boot hint when no orchestrator is available", async () => {
-    await act(async () => {
-      render(<App />);
-    });
-    expect(screen.getByTestId("cold-boot-hint")).toBeInTheDocument();
+  it("opens local input without an API key after boot for an existing library", async () => {
+    existing = true;
+    render(<App />);
+    expect(await screen.findByTestId("lyra-input")).toBeEnabled();
+    expect(screen.queryByTestId("cold-boot-hint")).toBeNull();
   });
 
   it("renders settings panel (closed by default)", async () => {
@@ -56,6 +60,7 @@ describe("App", () => {
   });
 
   it("shows reflecting overlay while reflectNow is pending", async () => {
+    await setAllowed("reflect", true);
     // reflectNow never resolves during this test — overlay stays visible
     let resolveReflect!: () => void;
     (reflectNow as ReturnType<typeof vi.fn>).mockReturnValue(

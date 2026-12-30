@@ -7,7 +7,7 @@ export type SlashCommand =
   | { kind: "stats" }        // opens Data Explorer at the llm_usage tab
   | { kind: "explorer" }     // opens Data Explorer at the default (turns) tab
   | { kind: "help" }         // opens Help overlay
-  | { kind: "reload-musics" } // wipes library tables and re-imports from the configured root
+  | { kind: "reload-musics" } // rescans the configured root without clearing the index
   | { kind: "week" };         // generates weekly view
 
 /** Returns a command object when the trimmed input is one of the known slash

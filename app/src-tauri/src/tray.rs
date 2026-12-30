@@ -53,15 +53,37 @@ impl TrayController {
         let dim_bytes = dim_rgba(&bright_rgba, DIM_ALPHA_SCALE);
 
         let tray_id = TrayIconId::new(TRAY_ID);
-        let tray = TrayIconBuilder::with_id(tray_id.clone())
+        let builder = TrayIconBuilder::with_id(tray_id.clone())
             .icon(bright)
             // macOS system menu-bar icons should follow the template
             // convention so they blend with dark/light appearance.
             .icon_as_template(true)
-            .tooltip("Lyra")
+            .tooltip("Lyra");
+        #[cfg(windows)]
+        let builder = {
+            use tauri::menu::{Menu, MenuItem};
+            let open = MenuItem::with_id(app, "lyra-open", "打开 Lyra", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "lyra-quit", "退出 Lyra", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &quit])?;
+            builder
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "lyra-open" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "lyra-quit" => app.exit(0),
+                    _ => {}
+                })
+        };
+        let tray = builder
             .on_tray_icon_event(|tray, event| {
                 // Left-click on the tray icon toggles the main window's
-                // visibility. Right-click is left for a future menu.
+                // visibility. Windows has a separate right-click menu.
                 if let TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
@@ -71,9 +93,10 @@ impl TrayController {
                     let app = tray.app_handle();
                     if let Some(win) = app.get_webview_window("main") {
                         let visible = win.is_visible().unwrap_or(false);
-                        if visible {
+                        if visible && !win.is_minimized().unwrap_or(false) {
                             let _ = win.hide();
                         } else {
+                            let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
@@ -124,9 +147,7 @@ impl TrayController {
                         let _ = tray.set_icon(Some(img));
                     }
                     show_bright = !show_bright;
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        BREATH_HALF_CYCLE_MS,
-                    ));
+                    std::thread::sleep(std::time::Duration::from_millis(BREATH_HALF_CYCLE_MS));
                 }
                 // Restore bright frame so a stopped tray isn't left dim.
                 if let Some(tray) = app.tray_by_id(&tray_id) {
@@ -153,10 +174,7 @@ pub struct TrayState(pub TrayController);
 
 /// Tauri command exposed to the frontend: `invoke("tray_set_breathing", { on })`.
 #[tauri::command]
-pub async fn tray_set_breathing(
-    state: State<'_, TrayState>,
-    on: bool,
-) -> Result<(), String> {
+pub async fn tray_set_breathing(state: State<'_, TrayState>, on: bool) -> Result<(), String> {
     state.0.set_breathing(on);
     Ok(())
 }

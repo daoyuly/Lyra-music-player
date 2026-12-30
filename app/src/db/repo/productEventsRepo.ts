@@ -61,8 +61,42 @@ export async function listRecent(limit: number): Promise<ProductEvent[]> {
 export async function purgeOlderThan(cutoffMs: number): Promise<number> {
   const db = await getDb();
   const result = await db.execute(
-    `DELETE FROM product_events WHERE ts < ?`,
+    `DELETE FROM product_events WHERE ts < ? AND kind != 'first_open'`,
     [cutoffMs],
   );
   return result.rowsAffected;
+}
+
+/** One cumulative local row per successful start. A crash leaves the last
+ * confirmed frame count, never a time range to extend on the next boot. */
+export async function saveListeningProgress(
+  data: import("../../turn/listeningMeter").ListeningSnapshot,
+): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `INSERT INTO product_events (id, ts, kind, payload_json)
+     VALUES (?, ?, 'listening_progress', ?)
+     ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json`,
+    [`listen:${data.turnId}`, data.startedAt, JSON.stringify(data)],
+  );
+}
+
+// An upgrade with existing local history cannot establish a first-open time.
+export async function recordFirstOpen(ts = Date.now()): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `INSERT OR IGNORE INTO product_events (id, ts, kind, payload_json)
+     SELECT 'first_open', ?, 'first_open', json_object('existing',
+       EXISTS (SELECT 1 FROM playback_events) OR EXISTS (SELECT 1 FROM library_tracks)
+       OR EXISTS (SELECT 1 FROM product_events WHERE kind = 'listening_progress'))`,
+    [ts],
+  );
+}
+
+export async function listeningHistory() {
+  const db = await getDb();
+  return db.select<Pick<ProductEvent, "ts" | "kind" | "payload_json">[]>(
+    `SELECT ts, kind, payload_json FROM product_events
+     WHERE kind IN ('first_open', 'listening_progress')`,
+  );
 }

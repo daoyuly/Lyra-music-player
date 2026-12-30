@@ -20,6 +20,7 @@ export type WeatherSnapshot = {
 
 export type WeatherFetchDeps = {
   enabled: boolean;
+  signal?: AbortSignal;
   manualLat?: number | null;
   manualLon?: number | null;
   fetchFn?: typeof fetch;
@@ -65,7 +66,7 @@ async function defaultGeolocate(): Promise<{ lat: number; lon: number } | null> 
 export async function ensureWeatherSnapshot(
   deps: WeatherFetchDeps,
 ): Promise<WeatherSnapshot | null> {
-  if (!deps.enabled) return null;
+  if (!deps.enabled || deps.signal?.aborted) return null;
   const now = deps.now ?? Date.now;
   const ts = now();
 
@@ -83,6 +84,7 @@ export async function ensureWeatherSnapshot(
     !Number.isFinite(lon)
   ) {
     const geo = await geolocate();
+    if (deps.signal?.aborted) return null;
     if (!geo) return cache; // stale ok if any
     lat = geo.lat;
     lon = geo.lon;
@@ -100,7 +102,8 @@ export async function ensureWeatherSnapshot(
       `?latitude=${encodeURIComponent(String(lat))}` +
       `&longitude=${encodeURIComponent(String(lon))}` +
       `&current=weather_code,temperature_2m`;
-    const res = await fetchFn(url);
+    const res = await (deps.signal ? fetchFn(url, { signal: deps.signal, redirect: "error" }) : fetchFn(url));
+    if (deps.signal?.aborted) return null;
     if (!res.ok) {
       console.warn(`[lyra] weather fetch failed: ${res.status}`);
       return cache;
@@ -108,6 +111,7 @@ export async function ensureWeatherSnapshot(
     const body = (await res.json()) as {
       current?: { weather_code?: number; temperature_2m?: number };
     };
+    if (deps.signal?.aborted) return null;
     const code = body.current?.weather_code;
     const temp = body.current?.temperature_2m;
     if (typeof code !== "number" || !Number.isFinite(code)) return cache;
@@ -120,6 +124,7 @@ export async function ensureWeatherSnapshot(
     };
     return cache;
   } catch (err) {
+    if (deps.signal?.aborted) return null;
     console.warn(`[lyra] weather fetch error:`, err);
     return cache;
   }

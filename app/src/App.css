@@ -170,7 +170,7 @@ button {
   opacity: 0.85;
 }
 
-.settings-modal input {
+.settings-modal input:not([type="checkbox"]) {
   width: 100%;
   box-sizing: border-box;
 }
@@ -188,4 +188,18 @@ button {
     color: #f6f6f6;
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
   }
+}
+
+:root:has(.win-ambient) .settings-modal {
+  width: min(480px, 94vw);
+  min-width: 0;
+  max-height: 90vh;
+  padding: 20px 24px;
+}
+:root:has(.win-ambient) .settings-modal > * { flex-shrink: 0; }
+:root:has(.win-ambient) .settings-actions {
+  position: sticky;
+  bottom: -20px;
+  padding: 14px 0 20px;
+  background: inherit;
 }

@@ -1,11 +1,14 @@
 import type { LibraryTrack } from "../types";
 
-export const PLAYBACK_COOLDOWN_MS = 60 * 60 * 1000;
+export const HOUR_MS = 60 * 60 * 1000;
+export const PLAYBACK_COOLDOWN_MS = 6 * HOUR_MS;
+export const PLAYBACK_HISTORY_MS = 7 * 24 * HOUR_MS;
 const DURATION_TOLERANCE_MS = 2_000;
 const VERSION_MARKER = /\b(?:live|remix|mix|remaster(?:ed)?|acoustic|demo|instrumental|cover|karaoke|extended|radio edit)\b|现场|現場|翻唱|混音|重制|重製|伴奏|纯音乐版|純音樂版/u;
 
 export type PlaybackIdentity = {
   trackId: string;
+  contentHash?: string | null;
   path: string | null;
   title: string | null;
   artist: string | null;
@@ -27,6 +30,7 @@ export type PlaybackHistoryRepo = {
 export function playbackIdentity(track: LibraryTrack): PlaybackIdentity {
   return {
     trackId: track.id,
+    contentHash: track.content_hash ?? null,
     path: track.path,
     title: track.title ?? null,
     artist: track.artist ?? null,
@@ -41,6 +45,7 @@ export function normalizeMusicCredit(value: string | null | undefined): string {
 
 /** Match recordings, not compositions. Do not remove version labels from titles. */
 export function sameRecording(a: PlaybackIdentity, b: PlaybackIdentity): boolean {
+  if (a.contentHash && a.contentHash === b.contentHash) return true;
   if (a.trackId === b.trackId || (a.path && a.path === b.path)) return true;
   const title = normalizeMusicCredit(a.title);
   const artist = normalizeMusicCredit(a.artist);
@@ -75,7 +80,7 @@ export class PlaybackHistory {
   }
 
   async recentAt(now: number): Promise<PlaybackEvent[]> {
-    const cutoff = now - PLAYBACK_COOLDOWN_MS;
+    const cutoff = now - PLAYBACK_HISTORY_MS;
     for (const [id, event] of this.memory) {
       if (event.startedAt <= cutoff) {
         this.memory.delete(id);
@@ -87,7 +92,10 @@ export class PlaybackHistory {
     const stored = await this.repo?.listSince(cutoff).catch(() => []);
     // Merge after the query so a play started while it was in flight is included.
     const merged = new Map(stored?.map((e) => [e.turnId, e]));
-    for (const [id, event] of this.memory) merged.set(id, event);
+    // A background scan may have filled the hash after this in-memory start.
+    for (const [id, event] of this.memory) {
+      if (!merged.get(id)?.identity.contentHash) merged.set(id, event);
+    }
     return [...merged.values()].filter((e) => e.startedAt > cutoff && e.startedAt <= now);
   }
 

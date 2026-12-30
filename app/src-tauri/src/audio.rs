@@ -35,6 +35,20 @@ struct PauseState {
     since: Option<Instant>,
 }
 
+/// One counter per decoder. An old decoder draining after a swap must never
+/// add frames to its successor. Pauses and sleep consume no source frames.
+struct FrameCounter {
+    id: u64,
+    rate: u32,
+    frames: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct PlaybackProgress {
+    pub id: u64,
+    pub ms: u64,
+}
+
 /// Owns the audio pipeline. `OutputStream` (the `!Send` cpal handle) lives
 /// forever on a dedicated audio thread; only the `Send + Sync`
 /// `OutputStreamHandle` crosses thread boundaries. This keeps the struct
@@ -48,6 +62,7 @@ pub struct AudioPlayer {
     // read this to decide whether their "song finished" observation is
     // still relevant (i.e., the playback wasn't superseded by a new one).
     current_id: Arc<AtomicU64>,
+    progress: Mutex<Option<FrameCounter>>,
     // Per-playback pause state. Reset on every `play_file`.
     paused: Arc<Mutex<PauseState>>,
     // 记忆化的当前音量。set_volume 更新它,play_file 在开新 Sink 后立刻应用,
@@ -101,6 +116,7 @@ impl AudioPlayer {
             handle,
             sink: Arc::new(Mutex::new(None)),
             current_id: Arc::new(AtomicU64::new(0)),
+            progress: Mutex::new(None),
             paused: Arc::new(Mutex::new(PauseState::default())),
             volume: Arc::new(Mutex::new(1.0)),
             speech: Arc::new(Mutex::new(None)),
@@ -140,9 +156,12 @@ impl AudioPlayer {
         let decoder = Decoder::new(reader).map_err(|e| AudioError::Decode(e.to_string()))?;
         // convert_samples yields f32 in [-1, 1]. The tap copies those
         // samples into a ring; it does not filter or delay playback.
+        let frames = Arc::new(AtomicU64::new(0));
+        let rate = decoder.sample_rate().max(1);
         let tapped = FreqTap::new(
             decoder.convert_samples::<f32>(),
             Arc::clone(&self.spectrum),
+            Arc::clone(&frames),
         );
 
         // Create the sink upfront so a failure here doesn't leave shared
@@ -167,6 +186,7 @@ impl AudioPlayer {
             // Append AFTER stopping the old sink — otherwise both sinks
             // feed the shared handle for a lock-acquisition-window worth
             // of samples, causing audible double-audio at each swap.
+            *self.progress.lock().unwrap() = Some(FrameCounter { id, rate, frames });
             new_sink.append(tapped);
             *guard = Some(new_sink);
         }
@@ -280,8 +300,19 @@ impl AudioPlayer {
         if let Some(sink) = guard.take() {
             sink.stop();
         }
+        *self.progress.lock().unwrap() = None;
         drop(guard);
         self.spectrum.silence();
+    }
+
+    // Keep the final sample count readable after the natural end callback.
+    pub fn progress(&self) -> Option<PlaybackProgress> {
+        let guard = self.progress.lock().unwrap();
+        let count = guard.as_ref()?;
+        Some(PlaybackProgress {
+            id: count.id,
+            ms: count.frames.load(Ordering::Relaxed) * 1000 / u64::from(count.rate),
+        })
     }
 
     /// Latest low / mid / high energy of the playing song, each in [0, 1],
@@ -636,13 +667,15 @@ struct FreqTap<S> {
     channels: u16,
     acc: f32,
     seen: u16,
+    frames: Arc<AtomicU64>,
+    played: u64,
 }
 
 impl<S> FreqTap<S>
 where
     S: Source<Item = f32>,
 {
-    fn new(inner: S, bus: Arc<SpectrumBus>) -> Self {
+    fn new(inner: S, bus: Arc<SpectrumBus>, frames: Arc<AtomicU64>) -> Self {
         let channels = inner.channels().max(1);
         let rate = inner.sample_rate().max(1);
         bus.sample_rate.store(rate, Ordering::Relaxed);
@@ -653,6 +686,8 @@ where
             channels,
             acc: 0.0,
             seen: 0,
+            frames,
+            played: 0,
         }
     }
 }
@@ -671,6 +706,8 @@ where
             let mono = self.acc / self.channels as f32;
             self.acc = 0.0;
             self.seen = 0;
+            self.played += 1;
+            self.frames.store(self.played, Ordering::Relaxed);
             self.bus.push(mono);
         }
         Some(sample)

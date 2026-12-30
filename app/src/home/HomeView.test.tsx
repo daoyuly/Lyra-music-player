@@ -1,5 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { pausePlayback, resumePlayback } from "../audio/player";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { HomeView } from "./HomeView";
 import type { Orchestrator, OrchestratorState } from "../turn/Orchestrator";
 
@@ -38,6 +39,27 @@ vi.mock("../audio/player", () => ({
   pausePlayback: vi.fn(async () => {}),
   resumePlayback: vi.fn(async () => {}),
 }));
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+describe("Windows home", () => {
+  it("starts with an accessible player and opens the library, settings and help", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    const orc = makeStubOrchestrator({ kind: "idle" });
+    const library = vi.fn(), settings = vi.fn(), help = vi.fn();
+    render(<HomeView orchestrator={orc} onOpenSettings={settings} onOpenHelp={help} onOpenDataExplorer={library} />);
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    click("播放");
+    expect(orc.onUserInput).toHaveBeenCalledWith("来首歌");
+    expect(screen.getByRole("button", { name: "重播" })).toBeDisabled();
+    click("曲库");
+    click("设置");
+    click("帮助");
+    expect(library).toHaveBeenCalledWith("library");
+    expect(settings).toHaveBeenCalledOnce();
+    expect(help).toHaveBeenCalledOnce();
+  });
+});
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
@@ -121,6 +143,28 @@ describe("HomeView — playing state", () => {
     },
   };
 
+  it("shares pause state between Windows controls and Space, and routes replay and skip", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    const orc = makeStubOrchestrator(playingState);
+    await act(async () => {
+      render(<HomeView orchestrator={orc} onOpenSettings={vi.fn()} onOpenHelp={vi.fn()} onOpenDataExplorer={vi.fn()} />);
+    });
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const settings = screen.getByRole("button", { name: "设置" });
+    expect(fireEvent.keyDown(settings, { key: " " })).toBe(true);
+    expect(screen.getByRole("button", { name: "暂停" })).toBeEnabled();
+    click("暂停");
+    expect(pausePlayback).toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "继续" })).toBeEnabled();
+    fireEvent.keyDown(window, { key: " " });
+    expect(resumePlayback).toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "暂停" })).toBeEnabled();
+    click("重播");
+    click("换一首");
+    expect(orc.onUserInput).toHaveBeenNthCalledWith(1, "再来一遍");
+    expect(orc.onUserInput).toHaveBeenNthCalledWith(2, "换一首");
+  });
+
   it("shows real title and artist from song", () => {
     const orc = makeStubOrchestrator(playingState);
     render(<HomeView onOpenSettings={() => {}} onOpenDataExplorer={() => {}} onOpenHelp={() => {}} orchestrator={orc} />);
@@ -182,6 +226,14 @@ describe("HomeView — proactive-pending state", () => {
     rationale: "早安。我想先放这首给你。",
   };
 
+  it("accepts the displayed Windows offer rather than starting a new request", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    const orc = makeStubOrchestrator(pendingState);
+    render(<HomeView orchestrator={orc} onOpenSettings={vi.fn()} onOpenHelp={vi.fn()} onOpenDataExplorer={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "播放" }));
+    expect(orc.onUserInput).toHaveBeenCalledWith("就这首");
+  });
+
   it("shows rationale and offered song", () => {
     const orc = makeStubOrchestrator(pendingState);
     render(<HomeView onOpenSettings={() => {}} onOpenDataExplorer={() => {}} onOpenHelp={() => {}} orchestrator={orc} />);
@@ -193,6 +245,15 @@ describe("HomeView — proactive-pending state", () => {
 });
 
 describe("HomeView — error state", () => {
+  it("allows another request or opening the folder settings after playback failure", () => {
+    const orc = makeStubOrchestrator({ kind: "error", message: "无法播放，请换曲或重新选择目录" });
+    const open = vi.fn();
+    render(<HomeView onOpenSettings={open} onOpenDataExplorer={vi.fn()} onOpenHelp={vi.fn()} orchestrator={orc} />);
+    expect(screen.getByTestId("lyra-input")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: /重新选择音乐文件夹/ }));
+    expect(open).toHaveBeenCalledOnce();
+  });
+
   it("shows error message in small note", () => {
     const orc = makeStubOrchestrator({
       kind: "error",

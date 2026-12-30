@@ -77,3 +77,22 @@ describe("wipeAllData", () => {
     await expect(wipeAllData()).rejects.toThrow("file locked");
   });
 });
+
+it("releases Windows SQLite handles before deleting the library", async () => {
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  mockInvoke.mockReset().mockResolvedValue(true);
+  try {
+    await wipeAllData();
+    expect(mockInvoke.mock.calls.slice(-2)).toEqual([
+      ["plugin:sql|close", { db: "sqlite:lyra.db" }],
+      ["data_wipe"],
+    ]);
+    mockInvoke.mockClear().mockImplementation(async cmd => {
+      if (cmd === "plugin:sql|close") throw new Error("busy");
+    });
+    await expect(wipeAllData()).rejects.toThrow("busy");
+    expect(mockInvoke).not.toHaveBeenCalledWith("data_wipe");
+  } finally {
+    platform.mockRestore();
+  }
+});

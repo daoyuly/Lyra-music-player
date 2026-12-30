@@ -5,16 +5,10 @@ import { serializeMemoryMd } from "./writer";
 
 /**
  * Read memory.md → parse → append moment to salientMoments → serialize → write back.
- * Falls back to an empty parsed memory if the file is missing or empty.
+ * The native reader returns "" for a missing file. Propagate other errors to avoid overwriting valid memory.
  */
 export async function appendSalientMomentToMemoryMd(moment: SalientMoment): Promise<void> {
-  let content: string;
-  try {
-    content = await readMemoryFile();
-  } catch {
-    content = "";
-  }
-
+  const content = await readMemoryFile();
   const parsed = parseMemoryMd(content);
   parsed.salientMoments.push(moment);
   const updated = serializeMemoryMd(parsed);

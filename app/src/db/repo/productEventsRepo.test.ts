@@ -133,3 +133,36 @@ describe("productEventsRepo — payload_json round-trip", () => {
     expect(JSON.parse(stored)).toEqual(payload);
   });
 });
+
+const sqlite = process.getBuiltinModule?.("node:sqlite");
+it.runIf(sqlite)("persists the first opening only once and reads all cumulative rows without unrelated events", async () => {
+  const db = new sqlite!.DatabaseSync(":memory:");
+  const { listeningHistory, recordFirstOpen, saveListeningProgress } = await import("./productEventsRepo");
+  try {
+    db.exec(`CREATE TABLE playback_events(id);
+      CREATE TABLE library_tracks(id);
+      CREATE TABLE product_events(id TEXT PRIMARY KEY, ts INTEGER, kind TEXT, payload_json TEXT);`);
+    getDbMock.mockResolvedValue({
+      execute: (sql: string, params: string[]) => db.prepare(sql).run(...params),
+      select: (sql: string) => db.prepare(sql).all(),
+    });
+    await recordFirstOpen(123);
+    await record("demo_started", { title: "secret" });
+    for (let i = 0; i < 205; i++) {
+      const data = { turnId: String(i), sessionId: "1", source: "request" as const, startedAt: 500,
+        trackDurationMs: 180000, byDay: {}, listenedMs: 0, reason: null, endedAt: null };
+      await saveListeningProgress(data);
+      await saveListeningProgress({ ...data, listenedMs: 1234, byDay: { "1970-01-01": 1234 } });
+    }
+    await recordFirstOpen(456);
+    const rows = await listeningHistory();
+    expect(rows).toHaveLength(206);
+    expect(rows.find(r => r.kind === "first_open")).toMatchObject({ ts: 123, payload_json: '{"existing":0}' });
+    expect(rows.filter(r => r.kind === "listening_progress").every(r => JSON.parse(r.payload_json).listenedMs === 1234)).toBe(true);
+    db.exec("DELETE FROM product_events WHERE kind = 'first_open'");
+    await recordFirstOpen(789);
+    expect((await listeningHistory()).find(r => r.kind === "first_open")?.payload_json).toBe('{"existing":1}');
+  } finally {
+    db.close();
+  }
+});

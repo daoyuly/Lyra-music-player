@@ -37,7 +37,8 @@ export function InputBox({
 
   const handleKey = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      if (disabled) return;
+      // An IME uses Enter to commit a candidate before the request is ready.
+      if (disabled || e.nativeEvent.isComposing || e.keyCode === 229) return;
       if (e.key !== "Enter" || e.shiftKey) return;
       e.preventDefault();
       const text = value.trim();

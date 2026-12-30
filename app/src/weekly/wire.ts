@@ -1,3 +1,4 @@
+import { consentSignal } from "../privacy/consent";
 import { invoke } from "@tauri-apps/api/core";
 import { appDataDir, join } from "@tauri-apps/api/path";
 import * as turnRepo from "../db/repo/turnRepo";
@@ -60,8 +61,9 @@ export async function makeWeeklyDeps(): Promise<RunWeeklyDeps> {
  *  auto-off in Settings takes effect on the next Sunday tick. */
 export async function autoWeeklyTrigger(): Promise<RunWeeklyResult | null> {
   try {
+    const grant = consentSignal("weekly");
     const deps = await makeWeeklyDeps();
-    return await runWeekly({ now: new Date(), onDemand: false, deps });
+    return await runWeekly({ now: new Date(), onDemand: false, deps, grant });
   } catch (e) {
     console.error("[weekly] autoWeeklyTrigger error:", e);
     return null;
@@ -74,6 +76,7 @@ export async function autoWeeklyTrigger(): Promise<RunWeeklyResult | null> {
  *  invoking Claude again). Returns null on failure or true-skip. */
 export async function onDemandWeeklyOpen(): Promise<string | null> {
   try {
+    const grant = consentSignal("weekly");
     const deps = await makeWeeklyDeps();
     const win = (await import("./weeklyPaths")).rolling7dWindow(new Date());
     const existing = await deps.weeklyRepo.findByWindow(win.start, win.end);
@@ -84,7 +87,8 @@ export async function onDemandWeeklyOpen(): Promise<string | null> {
       }
       await deps.weeklyRepo.deleteByWindow(win.start, win.end);
     }
-    const out = await runWeekly({ now: new Date(), onDemand: true, deps });
+    if (grant.aborted) return null;
+    const out = await runWeekly({ now: new Date(), onDemand: true, deps, grant });
     if (out.skipped) return null;
     return out.html;
   } catch (e) {

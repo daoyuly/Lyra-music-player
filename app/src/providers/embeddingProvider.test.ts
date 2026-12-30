@@ -1,3 +1,4 @@
+import { setAllowed } from "../privacy/consent";
 import { describe, expect, it, beforeEach, vi } from "vitest";
 
 const fetchMock = vi.fn();
@@ -19,7 +20,8 @@ import {
   createEmbeddingProvider,
 } from "./embeddingProvider";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await setAllowed("embedding", true);
   fetchMock.mockReset();
   getSecretMock.mockReset();
 });

@@ -1,5 +1,6 @@
 import type { SoulState, PAD } from "../types";
 import { upsertSoulState, loadSoulState } from "../db/repo/soulRepo";
+import { listRecent } from "../db/repo/sharedMemoryRepo";
 
 export type SoulStore = {
   load(): Promise<SoulState>;
@@ -48,15 +49,23 @@ export function createSoulStore(agentId: string = DEFAULT_AGENT_ID): SoulStore {
   let cached: SoulState | null = null;
 
   async function load(): Promise<SoulState> {
-    const existing = await loadSoulState(agentId);
-    if (existing !== null) {
-      cached = existing;
-      return cached;
-    }
-    // Seed default on first load when row is missing
-    const defaultState = buildDefault(agentId);
-    await upsertSoulState(defaultState);
-    cached = defaultState;
+    const [existing, moments] = await Promise.all([
+      loadSoulState(agentId),
+      listRecent(3).catch(() => []),
+    ]);
+    const state = existing ?? buildDefault(agentId);
+    if (!existing) await upsertSoulState(state);
+
+    // SQLite returns newest first. Companion reads the last significance as prose.
+    cached = {
+      ...state,
+      shared_memory: moments.map((moment) => ({
+        timestamp: moment.timestampISO,
+        song_id: moment.songTitle,
+        context: moment.tags.join(" "),
+        significance: moment.narrative,
+      })).reverse(),
+    };
     return cached;
   }
 

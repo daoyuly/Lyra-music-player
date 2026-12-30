@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { CompanionAgent } from "../agents/CompanionAgent";
+import { ListeningMeter, type ListeningSnapshot } from "./listeningMeter";
 import { Orchestrator } from "./Orchestrator";
 import { mockRankedLibrary } from "./mockRankedLibrary";
 import type { CurrentEmotion, LibraryTrack, DialogueTurn, SoulState } from "../types";
@@ -140,13 +142,13 @@ describe("Orchestrator.onUserInput happy path", () => {
     };
     memoryContext.setMemoryContext({
       ...EMPTY_MEMORY,
-      facts: [fact],
+      facts: [{ ...fact, tags: ["#活动:运动"], n: 500, conclusion: "摇滚" }, fact],
       livingPortrait: { paragraphs: [portrait] },
-    });
+    }, 1);
 
     const deps = makeDeps();
     const orc = new Orchestrator(deps as any);
-    await orc.onUserInput("来一首歌");
+    await orc.onUserInput("凌晨来一首歌");
 
     expect(deps.companion.choose).toHaveBeenCalledOnce();
     const chooseArg = (deps.companion.choose as any).mock.calls[0][0];
@@ -173,6 +175,29 @@ describe("Orchestrator recommendation policy", () => {
     song_id: input.candidates[0].id, rationale: "test", target_profile: "test", needed_shift: "陪着",
   });
   const now = 60_000_000;
+
+  it.each(["", "   ", '{"song_id":'])("continues locally after a truncated companion response %j", async content => {
+    const chat = vi.fn(async () => ({
+      model: "glm-5.3-flash", content, usage: { input_tokens: 1869, output_tokens: 3000 },
+    }));
+    const record = vi.fn(async () => {});
+    const deps = makeDeps({
+      clock: () => now,
+      companion: new CompanionAgent({ provider: { id: "zhipu", chat } }),
+      library: { rankCandidates: async () => ranked },
+      playbackHistoryRepo: { record, listSince: async () => [
+        { turnId: "old", startedAt: now - 1000, identity: playbackIdentity(exact) },
+      ] },
+    });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("来点雨天音乐");
+    expect(chat).toHaveBeenCalledOnce();
+    expect(orc.getState().kind).toBe("playing");
+    expect(deps.audio.playFile).toHaveBeenCalledWith("/near.mp3", null);
+    expect(record).toHaveBeenCalledWith(expect.objectContaining({
+      identity: expect.objectContaining({ trackId: near.id }),
+    }));
+  });
 
   it("uses persisted playback to exclude a renamed copy on restart and passes scene evidence to Companion", async () => {
     const stored = new Map<string, PlaybackEvent>();
@@ -217,7 +242,7 @@ describe("Orchestrator recommendation policy", () => {
     const orc = new Orchestrator(deps as any);
     await orc.onUserInput("一直听雨天音乐");
     expect(rankCandidates).toHaveBeenCalledTimes(2);
-    wallClock += 1000; // the original recording is now exactly one hour old
+    wallClock += 1000; // the original recording is now exactly six hours old
     await orc.onSongComplete();
     expect(rankCandidates).toHaveBeenCalledTimes(2); // uses the prefetched ranking, not a prefetched pick
     expect(deps.audio.playFile).toHaveBeenLastCalledWith("/copy.mp3", 181_500);
@@ -1245,5 +1270,168 @@ describe("Orchestrator ActiveIntent (sticky listening intent)", () => {
     await orc.onUserInput("hi");
     const turn = (deps.turnRepo.insertTurn.mock.calls[0] as unknown[])[0] as DialogueTurn;
     expect(turn.agent_response.target_profile).toBe("x");
+  });
+});
+
+describe("local playback and asynchronous notes", () => {
+  function setup(explain: (input: unknown) => Promise<string>, available = true) {
+    const songs = ["a", "b", "c"].map(id => ({
+      id, origin: "local" as const, path: "/" + id + ".mp3", added_at: 0, title: id,
+    }));
+    const rankLocalCandidates = vi.fn(async () => songs.map((track, index) =>
+      ({ track, scene: "unrestricted", score: 1 - index * 0.3 })));
+    const setRationale = vi.fn(async () => {});
+    const companion = { choose: vi.fn(), explain: vi.fn(explain) };
+    const deps = makeDeps({
+      modelAvailable: available,
+      library: { rankLocalCandidates, rankCandidates: vi.fn() },
+      companion,
+      turnRepo: { insertTurn: vi.fn(async () => {}), setRationale },
+    });
+    const orc = new Orchestrator(deps as any);
+    return { deps: { ...deps, companion }, orc, setRationale };
+  }
+
+  it("starts audio before explanation, then updates just the active note", async () => {
+    let finish!: (text: string) => void;
+    const note = new Promise<string>(resolve => { finish = resolve; });
+    const { deps, orc, setRationale } = setup(() => note);
+    await orc.onUserInput("有点累");
+    expect(orc.getState().kind).toBe("playing");
+    expect(deps.audio.playFile).toHaveBeenCalledOnce();
+    expect(deps.emotion.analyze).not.toHaveBeenCalled();
+    expect(deps.companion.choose).not.toHaveBeenCalled();
+    expect(deps.library.rankCandidates).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(deps.companion.explain).toHaveBeenCalledOnce());
+    expect(deps.audio.playFile.mock.invocationCallOrder[0]).toBeLessThan(deps.companion.explain.mock.invocationCallOrder[0]);
+    const before = orc.getState();
+    if (before.kind !== "playing") throw new Error("not playing");
+    finish("放慢一点。");
+    await vi.waitFor(() => expect(setRationale).toHaveBeenCalledWith(before.turn.id, "放慢一点。"));
+    expect(orc.getState()).toMatchObject({ kind: "playing", turn: { agent_response: { rationale: "放慢一点。" } } });
+    expect(deps.audio.playFile).toHaveBeenCalledOnce();
+  });
+
+  it.each(["skip", "complete", "next"])("discards late notes after %s", async action => {
+    let finish!: (text: string) => void;
+    const note = new Promise<string>(resolve => { finish = resolve; });
+    let count = 0;
+    const { deps, orc, setRationale } = setup(async () => ++count === 1 ? note : "");
+    await orc.onUserInput("来首歌");
+    await vi.waitFor(() => expect(count).toBe(1));
+    if (action === "skip") await orc.onSkip();
+    if (action === "complete") await orc.onSongComplete();
+    if (action === "next") await orc.onUserInput("换一首");
+    finish("不该出现");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(setRationale).not.toHaveBeenCalled();
+    expect(JSON.stringify(orc.getState())).not.toContain("不该出现");
+    if (action === "complete") {
+      expect(deps.audio.playFile).toHaveBeenCalledTimes(2);
+      expect(count).toBe(1);
+      expect(deps.library.rankCandidates).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([true, false])("keeps playing without a successful model, configured=%s", async available => {
+    const { deps, orc, setRationale } = setup(async () => { throw new Error("offline"); }, available);
+    await orc.onUserInput("放首歌");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(deps.companion.explain).toHaveBeenCalledTimes(available ? 1 : 0);
+    expect(orc.getState().kind).toBe("playing");
+    expect(setRationale).not.toHaveBeenCalled();
+    await orc.onUserInput("再来一遍");
+    expect(deps.audio.playFile.mock.calls[1]).toEqual(deps.audio.playFile.mock.calls[0]);
+    expect(deps.companion.explain).toHaveBeenCalledTimes(available ? 1 : 0);
+  });
+});
+
+describe("rendered listening time in the playback lifecycle", () => {
+  it("records one actual start per turn, counts a user switch and ignores stale or duplicate ends", async () => {
+    const save = vi.fn(async (_row: ListeningSnapshot) => {});
+    let id = 0;
+    let ms = 0;
+    const meter = new ListeningMeter(async () => ({ id, ms }), save);
+    const feedback = vi.fn(async () => {});
+    const updateTurn = vi.fn(async (_t: DialogueTurn) => {});
+    const deps = makeDeps({
+      audio: { playFile: vi.fn(async () => ++id), stop: vi.fn(async () => {}) },
+      turnRepo: { insertTurn: vi.fn(async () => {}), updateTurn }, meter, shiftFeedbackRepo: { insert: feedback },
+    });
+    const orc = new Orchestrator(deps as any);
+    await orc.onUserInput("播放《T1》");
+    ms = 15000;
+    await orc.checkpointListening();
+    ms = 25000;
+    await orc.onUserInput("换一首");
+    expect(feedback).toHaveBeenCalledWith(expect.objectContaining({ userAction: "skip", timeToActionMs: 25000 }));
+    expect(updateTurn.mock.calls[0][0].user_reaction.behavioral).toMatchObject({
+      listen_duration_ms: 25000, skipped: true, completed: false,
+    });
+    await orc.onSongComplete(1);
+    ms = 12345;
+    await Promise.all([orc.onSongComplete(2), orc.onSongComplete(2)]);
+    expect(id).toBe(3);
+    expect(updateTurn.mock.calls[1][0].user_reaction.behavioral).toMatchObject({
+      listen_duration_ms: 12345, completed: true, skipped: false,
+    });
+    await orc.onUserInput("再来一遍");
+    await vi.waitFor(() => expect(save.mock.calls[save.mock.calls.length - 1]?.[0].source).toBe("replay"));
+    const starts = save.mock.calls.map(([r]) => r).filter(r => r.listenedMs === 0 && !r.reason);
+    expect(starts.map(row => row.source)).toEqual(["named", "request", "continuation", "replay"]);
+    expect(starts[2].sessionId).toBe(starts[1].turnId);
+    expect(new Set(starts.map(row => row.turnId)).size).toBe(4);
+  });
+
+  it.each([["好的", "accepted", "offered"], ["换一首", "request", "t1"]])(
+    "separates a reply of %s from an unplayed offer", async (text, source, track) => {
+      const save = vi.fn(async (_row: ListeningSnapshot) => {});
+      const meter = new ListeningMeter(async () => null, save);
+      const deps = makeDeps({ meter, audio: { playFile: async () => 1, stop: vi.fn() } });
+      const orc = new Orchestrator(deps as any);
+      orc.startProactiveIntent({ kind: "morning" } as any,
+        { id: "offered", origin: "local", path: "/offer.mp3", added_at: 0 }, "morning");
+      await orc.onUserInput(text);
+      expect(save).toHaveBeenCalledOnce();
+      expect(save.mock.calls[0][0].source).toBe(source);
+      expect(orc.getState()).toMatchObject({ kind: "playing", song: { id: track } });
+    },
+  );
+
+  it("does not let a delayed skip checkpoint stop a newer song", async () => {
+    let release!: (progress: { id: number; ms: number }) => void;
+    const pending = new Promise<{ id: number; ms: number }>(resolve => { release = resolve; });
+    const save = vi.fn(async (_row: ListeningSnapshot) => {});
+    const meter = new ListeningMeter(() => pending, save);
+    let id = 0;
+    const audio = { playFile: async () => ++id, stop: vi.fn(async () => {}) };
+    const orc = new Orchestrator(makeDeps({ audio, meter }) as any);
+    await orc.onUserInput("来一首");
+    const oldSkip = orc.onSkip();
+    await orc.onUserInput("下一首");
+    expect(id).toBe(2);
+    release({ id: 1, ms: 6000 });
+    await oldSkip;
+    await vi.waitFor(() => expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ listenedMs: 6000, reason: "skip" }),
+    ));
+    expect(audio.stop).not.toHaveBeenCalled();
+    expect(orc.getState().kind).toBe("playing");
+  });
+
+  it("does not credit previews, failed playback or prepared candidates", async () => {
+    const save = vi.fn(async () => {});
+    const meter = new ListeningMeter(async () => null, save);
+    const deps = makeDeps({
+      audio: { playFile: vi.fn(async () => { throw new Error("bad file"); }), stop: vi.fn() },
+      meter,
+    });
+    const orc = new Orchestrator(deps as any);
+    orc.startProactiveIntent({ kind: "morning" } as any,
+      { id: "t1", origin: "local", path: "/x.mp3", added_at: 0 }, "morning");
+    await orc.checkpointListening();
+    await orc.onUserInput("来首歌");
+    expect(orc.getState().kind).toBe("error");
+    expect(save).not.toHaveBeenCalled();
   });
 });

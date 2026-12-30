@@ -39,6 +39,7 @@ export async function runWeekly(opts: {
   now: Date;
   onDemand?: boolean;
   deps: RunWeeklyDeps;
+  grant?: AbortSignal;
 }): Promise<RunWeeklyResult> {
   const { deps, now, onDemand = false } = opts;
 
@@ -77,6 +78,7 @@ export async function runWeekly(opts: {
     };
     fallback = true;
   } else {
+    opts.grant?.throwIfAborted();
     const out = await deps.agent.run({ raw, onDemand });
     letter = out.letter;
     fallback = out.fallback;
@@ -88,8 +90,10 @@ export async function runWeekly(opts: {
   const filename = filenameFor(window);
   const html_path = await deps.pathJoin(dir, filename);
 
+  opts.grant?.throwIfAborted();
   await deps.writeWeeklyHtml(html_path, html);
 
+  opts.grant?.throwIfAborted();
   await deps.weeklyRepo.insert({
     window_start: window.start,
     window_end: window.end,

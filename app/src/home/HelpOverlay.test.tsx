@@ -17,7 +17,16 @@ describe("HelpOverlay", () => {
     expect(screen.getByText("数据在哪里")).toBeInTheDocument();
   });
 
-  it("lists all five slash commands", () => {
+  it("explains local first play, version, independent opt-ins and revocation", () => {
+    render(<HelpOverlay open={true} onClose={() => {}} />);
+    const overlay = screen.getByTestId("help-overlay");
+    for (const text of ["0.1.0", "Apple Silicon", "macOS 14.0", "选择音乐文件夹", "来首歌",
+      "无需 API 密钥", "⌘=", "⌘⇧D", "云端授权与费用", "取消勾选立即关闭", "默认关闭"]) {
+      expect(overlay.textContent).toContain(text);
+    }
+  });
+
+  it("lists playback and settings commands", () => {
     render(<HelpOverlay open={true} onClose={() => {}} />);
     const overlay = screen.getByTestId("help-overlay");
     expect(overlay.textContent).toContain("/help");
@@ -55,4 +64,17 @@ describe("HelpOverlay", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
   });
+});
+
+it("describes Windows controls without Mac shortcuts", () => {
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  try {
+    render(<HelpOverlay open onClose={vi.fn()} />);
+    const help = screen.getByTestId("help-overlay");
+    expect(help).toHaveTextContent("Windows 10 / 11 x64");
+    expect(help).toHaveTextContent("Ctrl+Shift+D");
+    expect(help).not.toHaveTextContent(/⌘|macOS|Apple Silicon/);
+  } finally {
+    platform.mockRestore();
+  }
 });

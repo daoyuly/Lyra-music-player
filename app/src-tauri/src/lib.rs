@@ -2,6 +2,8 @@ pub mod audio;
 pub mod audio_features;
 pub mod data_export;
 pub mod dynamic_volume;
+mod legacy_v14;
+mod library_upgrade;
 pub mod library_scan;
 pub mod lyrics;
 pub mod secrets;
@@ -9,11 +11,12 @@ pub mod tray;
 pub mod tts;
 pub mod weekly;
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, State, WindowEvent};
-use tauri_plugin_sql::{Migration, MigrationKind};
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tray::{TrayController, TrayState};
 
 fn now_ms() -> u64 {
@@ -77,6 +80,11 @@ async fn audio_is_paused(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn audio_progress(state: State<'_, AppState>) -> Option<audio::PlaybackProgress> {
+    state.audio.progress()
+}
+
+#[tauri::command]
 async fn audio_spectrum(state: State<'_, AppState>) -> Result<audio::PlaybackSpectrum, String> {
     Ok(state.audio.spectrum())
 }
@@ -88,8 +96,12 @@ async fn audio_set_volume(state: State<'_, AppState>, volume: f32) -> Result<(),
 }
 
 #[tauri::command]
-async fn tts_speak(state: State<'_, AppState>, lines: Vec<tts::TtsLine>) -> Result<(), String> {
-    Arc::clone(&state.tts).speak(lines).await
+async fn tts_speak(
+    state: State<'_, AppState>,
+    lines: Vec<tts::TtsLine>,
+    permit: u64,
+) -> Result<(), String> {
+    Arc::clone(&state.tts).speak(lines, permit).await
 }
 
 #[tauri::command]
@@ -130,8 +142,8 @@ async fn secret_delete(key: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn library_scan(path: String) -> Result<Vec<library_scan::ScannedTrack>, String> {
-    library_scan::scan_directory(std::path::Path::new(&path)).map_err(|e| e.to_string())
+async fn library_scan(path: String) -> Result<library_scan::ScanReport, String> {
+    library_scan::scan_for_import(path).await
 }
 
 #[tauri::command]
@@ -201,6 +213,8 @@ async fn http_fetch(
     body: Option<String>,
 ) -> Result<HttpFetchResponse, String> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| format!("http_fetch client: {e}"))?;
@@ -239,105 +253,42 @@ async fn http_fetch(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Do not start a webview (or its background queries) on an unverified schema.
+    let mut context = tauri::generate_context!();
+    let windows = std::mem::take(&mut context.config_mut().app.windows);
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(
-            tauri_plugin_sql::Builder::default()
-                .add_migrations(
-                    "sqlite:lyra.db",
-                    vec![
-                        Migration {
-                            version: 1,
-                            description: "initial schema",
-                            sql: include_str!("../migrations/001_initial.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 2,
-                            description: "perception audit table",
-                            sql: include_str!("../migrations/002_perception_audit.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 3,
-                            description: "soul perception_tuning column",
-                            sql: include_str!("../migrations/003_soul_perception_tuning.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 4,
-                            description: "lyrics embeddings table",
-                            sql: include_str!("../migrations/004_lyrics_embeddings.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 5,
-                            description: "llm usage log",
-                            sql: include_str!("../migrations/005_llm_usage.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 6,
-                            description: "reasoning traces + latency columns",
-                            sql: include_str!("../migrations/006_reasoning_traces.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 7,
-                            description: "weekly_snapshots table",
-                            sql: include_str!("../migrations/007_weekly_snapshots.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 8,
-                            description: "shift_feedback table",
-                            sql: include_str!("../migrations/008_shift_feedback.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 9,
-                            description: "agent_runs + llm_usage agent_kind (Phase 4)",
-                            sql: include_str!("../migrations/009_agent_runs.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 10,
-                            description: "product analytics events (Iter Phase 0.1)",
-                            sql: include_str!("../migrations/010_product_events.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 11,
-                            description: "active_intent sticky listening intent",
-                            sql: include_str!("../migrations/011_active_intent.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 12,
-                            description: "DJ agent library_track_profiles",
-                            sql: include_str!("../migrations/012_track_profiles.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 13,
-                            description: "versioned local song analysis",
-                            sql: include_str!("../migrations/013_song_analysis.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                        Migration {
-                            version: 14,
-                            description: "confirmed playback history",
-                            sql: include_str!("../migrations/014_playback_history.sql"),
-                            kind: MigrationKind::Up,
-                        },
-                    ],
-                )
-                .build(),
-        )
-        .setup(|app| {
-            let player = Arc::new(audio::AudioPlayer::new().expect("audio init"));
+        .plugin(tauri_plugin_sql::Builder::default().build())
+        .setup(move |app| {
+            let dir = app.path().app_config_dir()?;
+            if let Err(error) = tauri::async_runtime::block_on(library_upgrade::prepare(&dir)) {
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(format!(
+                        "Lyra 未打开曲库。请保留 lyra.db 和备份，检查磁盘空间并关闭其他 Lyra 实例后重试。若仍失败，请按恢复指南使用匹配版本。\n\n数据库目录：{}\n备份目录：upgrade-backups（如已完成备份）\n\n{error}",
+                        dir.display()
+                    ))
+                    .title("曲库检查或升级失败")
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| handle.exit(1));
+                return Ok(());
+            }
+            let player = match audio::AudioPlayer::new() {
+                Ok(player) => Arc::new(player),
+                Err(error) => {
+                    let handle = app.handle().clone();
+                    app.dialog()
+                        .message(format!(
+                            "请检查耳机或扬声器，在系统设置中选择可用的默认输出设备，然后重新打开 Lyra。\n\n{error}"
+                        ))
+                        .title("无法打开音频设备")
+                        .kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+            };
             let tts = Arc::new(tts::Tts::new(Arc::clone(&player)));
             app.manage(AppState {
                 audio: player,
@@ -346,6 +297,9 @@ pub fn run() {
             });
             let tray_ctrl = TrayController::new(&app.handle()).expect("tray init");
             app.manage(TrayState(tray_ctrl));
+            for config in windows.iter().filter(|window| window.create) {
+                tauri::WebviewWindowBuilder::from_config(app, config)?.build()?;
+            }
             Ok(())
         })
         // Keep the app alive when the user closes the window — the tray
@@ -365,16 +319,21 @@ pub fn run() {
             audio_pause,
             audio_resume,
             audio_is_paused,
+            audio_progress,
             audio_spectrum,
             audio_set_volume,
             dynamic_volume_enable,
             dynamic_volume_disable,
+            tts::tts_set_allowed,
             tts_speak,
             tts_cancel,
             secret_set,
             secret_get,
             secret_delete,
             library_scan,
+            library_scan::library_confirm_missing,
+            library_scan::library_content_stamps,
+            library_scan::library_content_hashes,
             app_data_dir,
             memory_file_read,
             memory_file_write,
@@ -412,6 +371,6 @@ pub fn run() {
     });
 
     builder
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }

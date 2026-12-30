@@ -51,6 +51,13 @@ describe("classifyError / userFacingErrorMessage", () => {
     );
   });
 
+  it("distinguishes outdated schemas from other database failures", () => {
+    const error = "error returned from database: (code: 1) no such column: content_hash";
+    expect(userFacingErrorMessage(error)).toContain("[E_DB_SCHEMA] 曲库数据库升级未完成");
+    expect(userFacingErrorMessage(error)).toContain("content_hash");
+    expect(classifyError("database is locked")).toBe("E_DATABASE");
+  });
+
   it("prefixes UI messages with the code", () => {
     expect(userFacingErrorMessage(new TypeError("Load failed"))).toMatch(
       /^\[E_LLM_NETWORK\].*LLM 网络请求失败/,

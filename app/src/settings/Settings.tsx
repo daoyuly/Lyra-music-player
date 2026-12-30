@@ -1,8 +1,12 @@
+import { isWindows } from "../lib/platform";
 import { useEffect, useState } from "react";
 import { SECRET_KEYS, setSecret, getSecret } from "./secrets";
+import { CloudPermissions } from "./CloudPermissions";
+import { chooseLibraryDirectory, emptyMessage, scanError } from "../library/libraryScanFeedback";
 import { importLibrary } from "../library/libraryScan";
 import { lyricsRefill } from "../library/lyricsRefill";
 import { profilesRefill } from "../library/annotateProfiles";
+import { isAllowed } from "../privacy/consent";
 import { reflectNow } from "../reflect/trigger";
 import { enableDynamicVolume, disableDynamicVolume } from "../audio/dynamicVolume";
 import { exportAllData, wipeAllData } from "./dataOps";
@@ -17,6 +21,7 @@ export type SettingsProps = {
 };
 
 export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
+  const [choosing, setChoosing] = useState(false);
   const [libraryPath, setLibraryPath] = useState("");
   const [anthropic, setAnthropic] = useState("");
   const [deepseek, setDeepseek] = useState("");
@@ -111,6 +116,21 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
 
   if (!open) return null;
 
+  const onChoose = async () => {
+    setChoosing(true);
+    try {
+      const path = await chooseLibraryDirectory();
+      if (path) {
+        setLibraryPath(path);
+        setScanStatus("");
+      }
+    } catch (error) {
+      setScanStatus(scanError(error));
+    } finally {
+      setChoosing(false);
+    }
+  };
+
   const onSave = async () => {
     setSaving(true);
     try {
@@ -122,7 +142,6 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
       await setSecret(SECRET_KEYS.anthropicApiKey, anthropic);
       await setSecret(SECRET_KEYS.deepseekApiKey, deepseek);
       await setSecret(SECRET_KEYS.zhipuApiKey, zhipu);
-      await setSecret(SECRET_KEYS.libraryRootPath, libraryPath);
       await setSecret(SECRET_KEYS.dreamDailyTime, dreamDailyTime);
       await setSecret(SECRET_KEYS.dreamIdleMinutes, dreamIdleMinutes);
       await setSecret(SECRET_KEYS.weeklyTime, weeklyTime);
@@ -136,34 +155,42 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
       await setSecret(SECRET_KEYS.openaiApiKey, openaiKey);
       await setSecret(SECRET_KEYS.weeklyDirOverride, weeklyDir);
       await setSecret(SECRET_KEYS.weeklyAutoEnabled, weeklyAuto ? "true" : "false");
-      await setSecret(SECRET_KEYS.dynamicVolumeEnabled, dynamicVolume ? "true" : "false");
+      if (!isWindows()) await setSecret(SECRET_KEYS.dynamicVolumeEnabled, dynamicVolume ? "true" : "false");
       await setSecret(SECRET_KEYS.piAgentEnabled, piAgentEnabled ? "true" : "false");
       await setSecret(SECRET_KEYS.ollamaEnabled, ollamaEnabled ? "true" : "false");
       await setSecret(SECRET_KEYS.ollamaEndpoint, ollamaEndpoint || DEFAULT_OLLAMA_ENDPOINT);
       await setSecret(SECRET_KEYS.ollamaModel, ollamaModel || DEFAULT_OLLAMA_MODEL);
       // 立即生效,不用重启。enable 会触发 macOS 辅助功能权限请求(仅首次)。
       // 出错不阻塞保存流程 —— 用户下次开 app 会通过 boot hook 再试一次。
-      try {
-        if (dynamicVolume) await enableDynamicVolume();
-        else await disableDynamicVolume();
-      } catch (err) {
-        console.warn("[lyra] dynamic volume toggle failed:", err);
+      if (!isWindows()) {
+        try {
+          if (dynamicVolume) await enableDynamicVolume();
+          else await disableDynamicVolume();
+        } catch (err) {
+          console.warn("[lyra] dynamic volume toggle failed:", err);
+        }
       }
       setEmbeddingDirty(false);
+      onSchedulerUpdate?.(dreamDailyTime, Number(dreamIdleMinutes) || 0, weeklyTime);
       if (libraryPath) {
         setScanStatus("Scanning…");
         try {
-          const { imported, pruned } = await importLibrary(libraryPath);
+          const { imported, pruned, empty, reason } = await importLibrary(libraryPath);
+          if (empty) {
+            setScanStatus(emptyMessage(reason) + "已保留原曲库。");
+            return;
+          }
           const impMsg = `Imported ${imported} new track${imported === 1 ? "" : "s"}.`;
           const pruneMsg = pruned > 0
             ? ` Pruned ${pruned} stale row${pruned === 1 ? "" : "s"}.`
             : "";
           setScanStatus(`${impMsg}${pruneMsg}`);
         } catch (err) {
-          setScanStatus(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
+          setScanStatus(scanError(err));
+          return;
         }
       }
-      onSchedulerUpdate?.(dreamDailyTime, Number(dreamIdleMinutes) || 0, weeklyTime);
+      await setSecret(SECRET_KEYS.libraryRootPath, libraryPath);
       onClose();
     } finally {
       setSaving(false);
@@ -172,6 +199,10 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
 
   const onRefill = () => {
     if (refilling) return;
+    if (!isAllowed("embedding")) {
+      setScanStatus("请先在云端授权与费用中开启歌词向量。");
+      return;
+    }
     setRefilling(true);
     setScanStatus("Refilling lyrics embeddings…");
     void lyricsRefill()
@@ -200,6 +231,10 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
   };
 
   const onReflect = async () => {
+    if (!isAllowed("reflect")) {
+      setScanStatus("请先在云端授权与费用中开启反思。");
+      return;
+    }
     setSaving(true);
     try {
       const { appliedFacts, dreamAdded } = await reflectNow();
@@ -226,7 +261,7 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
 
   const onWipe = async () => {
     const confirmed = window.prompt(
-      '此操作将清空全部 Lyra 数据（对话记录、记忆、状态等）且不可恢复。\n确认请输入 "delete"：',
+      '此操作将清空全部 Lyra 数据（对话记录、记忆、状态、自动升级备份等）且不可恢复。\n确认请输入 "delete"：',
     );
     if (confirmed !== "delete") return;
     try {
@@ -238,18 +273,20 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
   };
 
   return (
-    <div role="dialog" aria-label="Settings" className="settings-modal">
-      <h2>Settings</h2>
+    <div role="dialog" aria-label={isWindows() ? "设置" : "Settings"} className="settings-modal">
+      <h2>{isWindows() ? "设置" : "Settings"}</h2>
+      <CloudPermissions />
       <label>
-        Music library folder
+        {isWindows() ? "音乐文件夹" : "Music library folder"}
         <input
           type="text"
-          placeholder="/Users/you/Music"
+          placeholder={isWindows() ? "D:\\Music" : "/Users/you/Music"}
           value={libraryPath}
           onChange={(e) => setLibraryPath(e.target.value)}
           disabled={!loaded}
         />
       </label>
+      <button disabled={choosing || saving || !loaded} onClick={onChoose}>选择音乐文件夹</button>
       {scanStatus && (
         <p style={{ opacity: 0.7, fontSize: "0.85em" }}>{scanStatus}</p>
       )}
@@ -387,7 +424,7 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
           placeholder="e.g. 121.47"
         />
       </label>
-      <label>
+      {!isWindows() && <label>
         <input
           type="checkbox"
           checked={dynamicVolume}
@@ -395,7 +432,7 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
           disabled={!loaded}
         />
         Dynamic volume — 键盘越忙，音乐越轻（首次启用需在系统设置里授予辅助功能权限）
-      </label>
+      </label>}
       <label>
         <input
           type="checkbox"
@@ -486,7 +523,7 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
           }
           title={
             embeddingDirty
-              ? "Save first — the provider/key isn't persisted yet."
+              ? (isWindows() ? "请先保存服务商和密钥。" : "Save first — the provider/key isn't persisted yet.")
               : undefined
           }
         >
@@ -519,10 +556,10 @@ export function Settings({ open, onClose, onSchedulerUpdate }: SettingsProps) {
       </div>
       <div className="settings-actions">
         <button onClick={onClose} disabled={saving}>
-          Cancel
+          {isWindows() ? "取消" : "Cancel"}
         </button>
-        <button onClick={onSave} disabled={saving || !loaded}>
-          Save
+        <button onClick={onSave} disabled={choosing || saving || !loaded}>
+          {isWindows() ? "保存" : "Save"}
         </button>
       </div>
       <p

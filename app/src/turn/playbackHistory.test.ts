@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { LibraryTrack } from "../types";
 import {
-  PLAYBACK_COOLDOWN_MS,
+  PLAYBACK_HISTORY_MS,
   PlaybackHistory,
   playbackIdentity,
   sameRecording,
@@ -19,6 +19,13 @@ function track(id: string, extra: Partial<LibraryTrack> = {}): LibraryTrack {
 }
 
 describe("playback identity", () => {
+  it("matches byte-identical copies without any metadata", () => {
+    const bare = { title: undefined, artist: undefined, content_hash: "a".repeat(64) };
+    const a = playbackIdentity(track("a", bare));
+    expect(sameRecording(a, playbackIdentity(track("b", bare)))).toBe(true);
+    expect(sameRecording(a, playbackIdentity(track("c", { ...bare, content_hash: undefined })))).toBe(false);
+  });
+
   it("recognizes credible duplicates and exact paths after reimport", () => {
     const first = playbackIdentity(track("a"));
     expect(sameRecording(first, playbackIdentity(track("b", {
@@ -46,7 +53,7 @@ describe("playback identity", () => {
 });
 
 describe("playback history", () => {
-  it("recovers starts after restart and includes no events exactly 60 minutes old", async () => {
+  it("recovers starts after restart and includes no events exactly seven days old", async () => {
     const a = track("a");
     const store = new Map<string, PlaybackEvent>();
     const repo = {
@@ -56,10 +63,20 @@ describe("playback history", () => {
     const first = new PlaybackHistory(repo);
     await first.recordStart("play-1", a, now);
     const second = new PlaybackHistory(repo);
-    expect(await second.recentAt(now + PLAYBACK_COOLDOWN_MS - 1)).toEqual([
+    expect(await second.recentAt(now + PLAYBACK_HISTORY_MS - 1)).toEqual([
       { turnId: "play-1", startedAt: now, identity: playbackIdentity(a) },
     ]);
-    expect(await second.recentAt(now + PLAYBACK_COOLDOWN_MS)).toEqual([]);
+    expect(await second.recentAt(now + PLAYBACK_HISTORY_MS)).toEqual([]);
+  });
+
+  it("uses the backfilled hash when memory predates the scan", async () => {
+    const identity = playbackIdentity(track("a", { content_hash: "new-hash" }));
+    const history = new PlaybackHistory({
+      listSince: async () => [{ turnId: "p", startedAt: now, identity }],
+      record: async () => {},
+    });
+    await history.recordStart("p", track("a"), now);
+    expect((await history.recentAt(now))[0].identity.contentHash).toBe("new-hash");
   });
 
   it("keeps successful starts in memory and retries failed persistence", async () => {

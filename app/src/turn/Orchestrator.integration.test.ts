@@ -193,6 +193,7 @@ vi.mock("../reflect/ReflectAgent", () => ({
 
 // Import the repos + trigger AFTER mocks are in place
 import { insertTurn, listRecentTurns } from "../db/repo/turnRepo";
+import { setAllowed } from "../privacy/consent";
 import { reflectNow } from "../reflect/trigger";
 
 // ---------------------------------------------------------------------------
@@ -433,6 +434,7 @@ describe("Orchestrator integration smoke — 10 turns + reflectNow", () => {
     await orc.onUserInput("好");
 
     // Invoke reflectNow() — uses stubbed ReflectAgent + fake DB + fake fileIO
+    await setAllowed("reflect", true);
     const stats = await reflectNow();
 
     // Stats sanity

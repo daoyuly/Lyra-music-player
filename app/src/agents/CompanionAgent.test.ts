@@ -68,6 +68,50 @@ const input: CompanionInput = {
   candidates,
 };
 
+describe("CompanionAgent.explain", () => {
+  it("asks once for plain text about the playing track only", async () => {
+    const provider = stub("  辛苦了，留几分钟听听这首吧。 ");
+    const agent = new CompanionAgent({ provider });
+    const note = await agent.explain({
+      ...input, candidateEvidence: new Map([["t1", "适合安静场景"]]),
+    });
+    expect(note).toBe("辛苦了，留几分钟听听这首吧。");
+    expect(provider.chat).toHaveBeenCalledOnce();
+    const [messages, options] = vi.mocked(provider.chat).mock.calls[0];
+    expect(options).toMatchObject({ agent: "caption", max_tokens: 128, enable_thinking: false });
+    expect(options?.response_format).toBeUndefined();
+    expect(messages[1].content).toContain(candidates[0].title);
+    expect(messages[1].content).toContain("适合安静场景");
+    expect(messages[1].content).not.toContain(candidates[1].title);
+    expect(messages[1].content).not.toContain("/tmp/");
+  });
+
+  it.each(["", "  ", "<think>推理。</think>推荐语。", "思考：分析用户心情。", "还没写完", validResponse])(
+    "rejects unusable text without retrying (%#)", async content => {
+      const provider = stub(content);
+      await expect(new CompanionAgent({ provider }).explain(input)).rejects.toThrow("unusable");
+      expect(provider.chat).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    { usage: { input_tokens: 200, output_tokens: 128 } },
+    { raw: { choices: [{ finish_reason: "length" }] } },
+    { raw: { stop_reason: "max_tokens" } },
+  ])("discards a truncated note even when it ends with punctuation (%#)", async metadata => {
+    const provider = stub("");
+    vi.mocked(provider.chat).mockResolvedValueOnce({ content: "先听听这首。", ...metadata });
+    await expect(new CompanionAgent({ provider }).explain(input)).rejects.toThrow("unusable");
+    expect(provider.chat).toHaveBeenCalledOnce();
+  });
+
+  it("does not request a note without a playing song", async () => {
+    const provider = stub("");
+    await expect(new CompanionAgent({ provider }).explain({ ...input, candidates: [] })).rejects.toThrow("no playing song");
+    expect(provider.chat).not.toHaveBeenCalled();
+  });
+});
+
 describe("CompanionAgent.choose", () => {
   it("returns ChosenSong from valid JSON with matching song_id", async () => {
     const a = new CompanionAgent({ provider: stub(validResponse) });
@@ -149,6 +193,23 @@ describe("CompanionAgent.choose", () => {
     const a = new CompanionAgent({ provider: stub(weird) });
     const out = await a.choose(input);
     expect(out.needed_shift).toBe("接住");
+  });
+
+  it("uses a safe alternate when the ID correction response is empty", async () => {
+    const provider = stubSequential('{"song_id":"outside"}', "");
+    const choice = await new CompanionAgent({ provider }).choose({
+      ...input, candidateEvidence: new Map(), lastSong: { ...candidates[0], origin: "local", added_at: 0 },
+    });
+    expect(choice.song_id).toBe("t2");
+    expect(provider.chat).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not hide provider errors behind a local pick", async () => {
+    const provider = stub("");
+    vi.mocked(provider.chat).mockRejectedValueOnce(new Error("Zhipu 401"));
+    await expect(new CompanionAgent({ provider }).choose({
+      ...input, candidateEvidence: new Map(),
+    })).rejects.toThrow("Zhipu 401");
   });
 
   it("throws CompanionAgentError on invalid JSON", async () => {

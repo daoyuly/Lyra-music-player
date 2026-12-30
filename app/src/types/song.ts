@@ -4,6 +4,7 @@ export type SongOrigin = "local" | "web" | "generated";
 export type LibraryTrack = {
   id: string;
   path: string;
+  content_hash?: string;
   origin: SongOrigin;
   title?: string;
   artist?: string;

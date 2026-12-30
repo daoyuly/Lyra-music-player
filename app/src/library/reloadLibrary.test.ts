@@ -39,54 +39,31 @@ describe("reloadLibrary", () => {
     expect(importLibraryMock).not.toHaveBeenCalled();
   });
 
-  it("clears the three library tables then re-imports and returns done", async () => {
+  it("reconciles the configured directory without wiping the index or stopping playback", async () => {
     getSecretMock.mockResolvedValueOnce("/Users/x/Music");
-    stopPlaybackMock.mockResolvedValueOnce(undefined);
-    executeMock.mockResolvedValue(undefined);
-    importLibraryMock.mockResolvedValueOnce({ imported: 7, pruned: 0 });
-
+    importLibraryMock.mockResolvedValueOnce({ imported: 7, pruned: 2 });
     const progress: string[] = [];
     const result = await reloadLibrary((p) => progress.push(p.kind));
-
-    expect(result).toEqual({ kind: "done", imported: 7, pruned: 0 });
-    expect(stopPlaybackMock).toHaveBeenCalledOnce();
-    const deleteStatements = executeMock.mock.calls.map((c) => c[0]);
-    expect(deleteStatements).toEqual([
-      "DELETE FROM library_lyrics_embeddings",
-      "DELETE FROM library_features",
-      "DELETE FROM library_tracks",
-    ]);
+    expect(result).toEqual({ kind: "done", imported: 7, pruned: 2 });
+    expect(stopPlaybackMock).not.toHaveBeenCalled();
+    expect(executeMock).not.toHaveBeenCalled();
     expect(importLibraryMock).toHaveBeenCalledWith("/Users/x/Music");
-    expect(progress).toEqual(["starting", "clearing", "scanning", "done"]);
+    expect(progress).toEqual(["starting", "scanning", "done"]);
   });
 
-  it("surfaces pruned count when importLibrary self-heals stale rows", async () => {
-    getSecretMock.mockResolvedValueOnce("/lib");
-    stopPlaybackMock.mockResolvedValueOnce(undefined);
-    executeMock.mockResolvedValue(undefined);
-    importLibraryMock.mockResolvedValueOnce({ imported: 3, pruned: 2 });
-
-    const result = await reloadLibrary();
-    expect(result).toEqual({ kind: "done", imported: 3, pruned: 2 });
+  it("reports a failed or empty walk and never clears previous data", async () => {
+    getSecretMock.mockResolvedValue("/lib");
+    importLibraryMock.mockRejectedValueOnce("曲库扫描不完整")
+      .mockResolvedValueOnce({ imported: 0, pruned: 0, empty: true });
+    expect(await reloadLibrary()).toEqual({ kind: "failed", message: "曲库扫描不完整" });
+    expect(await reloadLibrary()).toEqual({ kind: "empty" });
+    expect(executeMock).not.toHaveBeenCalled();
+    expect(stopPlaybackMock).not.toHaveBeenCalled();
   });
 
-  it("returns failed with the error message when a step throws", async () => {
-    getSecretMock.mockResolvedValueOnce("/lib");
-    stopPlaybackMock.mockResolvedValueOnce(undefined);
-    executeMock.mockRejectedValueOnce(new Error("db locked"));
-
-    const result = await reloadLibrary();
-    expect(result).toEqual({ kind: "failed", message: "db locked" });
+  it("reports a keychain failure without touching the library", async () => {
+    getSecretMock.mockRejectedValueOnce(new Error("locked"));
+    expect(await reloadLibrary()).toEqual({ kind: "failed", message: "locked" });
     expect(importLibraryMock).not.toHaveBeenCalled();
-  });
-
-  it("swallows a stopPlayback rejection so the reload still proceeds", async () => {
-    getSecretMock.mockResolvedValueOnce("/lib");
-    stopPlaybackMock.mockRejectedValueOnce(new Error("no active sink"));
-    executeMock.mockResolvedValue(undefined);
-    importLibraryMock.mockResolvedValueOnce({ imported: 0, pruned: 0 });
-
-    const result = await reloadLibrary();
-    expect(result).toEqual({ kind: "done", imported: 0, pruned: 0 });
   });
 });

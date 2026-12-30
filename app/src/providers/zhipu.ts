@@ -8,10 +8,14 @@ import type { Chunk, ChatStreamOptions } from "./chunk";
 import { providerFetchErrorMessage } from "../lib/formatError";
 import { lyraHttp, iterSseDataLines } from "../lib/lyraHttp";
 
-const DEFAULT_MODEL = "glm-5.2";
-// Hard-coded to match the CSP connect-src allowlist in tauri.conf.json.
-// If this ever changes, update the CSP simultaneously.
-const ENDPOINT = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
+// Default to a model included in the GLM Coding Plan (Lite) subscription.
+const DEFAULT_MODEL = "glm-5.3-flash";
+// Coding-plan endpoint: the GLM Coding Plan subscription quota only applies
+// to /api/coding/paas/v4 — the standard /api/paas/v4 endpoint bills
+// pay-as-you-go and fails with 1113 on subscription-only accounts.
+// Hard-coded to match the CSP connect-src allowlist in tauri.conf.json
+// (host-level: open.bigmodel.cn, so no CSP change needed).
+const ENDPOINT = "https://open.bigmodel.cn/api/coding/paas/v4/chat/completions";
 
 /**
  * ZhipuProvider — 智谱 GLM adapter, OpenAI-compat wire format.
@@ -36,7 +40,13 @@ export class ZhipuProvider implements ModelProvider {
     if (opts?.max_tokens != null) body.max_tokens = opts.max_tokens;
     if (opts?.temperature != null) body.temperature = opts.temperature;
     if (opts?.response_format) body.response_format = opts.response_format;
-    if (opts?.enable_thinking != null) body.enable_thinking = opts.enable_thinking;
+    // glm-5.3-flash always thinks — enable_thinking:false is rejected with
+    // 1210. Map the boolean onto effort levels instead: false → "low"
+    // (cheapest/fastest, the default), true → "high".
+    body.thinking = {
+      type: "enabled",
+      effort: opts?.enable_thinking ? "high" : "low",
+    };
 
     let result: { status: number; body: string };
     try {
@@ -58,7 +68,11 @@ export class ZhipuProvider implements ModelProvider {
     }
 
     const data = JSON.parse(result.body);
-    const content: string = data.choices?.[0]?.message?.content ?? "";
+    // Some gateways return an error envelope with HTTP 200. Do not
+    // mistake it for a successful completion with an empty answer.
+    if (data.error) throw new Error(`Zhipu ${data.error.code ?? "error"}: ${data.error.message ?? "request failed"}`);
+    if (!data.choices?.[0]?.message) throw new Error("Zhipu: missing response message");
+    const content: string = data.choices[0].message.content ?? "";
     const usage = data.usage
       ? {
           input_tokens: data.usage.prompt_tokens ?? 0,
@@ -82,10 +96,15 @@ export class ZhipuProvider implements ModelProvider {
       yield {
         type: "warning",
         message:
-          "Zhipu: enable_thinking forced to false because tools were requested",
+          "Zhipu: thinking effort forced to 'low' because tools were requested",
       };
     }
-    const effectiveEnableThinking = hasTools ? false : opts.enable_thinking;
+    // Default to the cheapest effort (see chat()); tools also force it per
+    // the conflict rule. enable_thinking:false → effort "low" (the model
+    // always thinks; "low" is the minimum).
+    const effectiveEnableThinking = hasTools
+      ? false
+      : (opts.enable_thinking ?? false);
 
     const body: Record<string, unknown> = {
       model: this.defaultModel,
@@ -95,8 +114,10 @@ export class ZhipuProvider implements ModelProvider {
     if (opts.max_tokens != null) body.max_tokens = opts.max_tokens;
     if (opts.temperature != null) body.temperature = opts.temperature;
     if (opts.tools != null) body.tools = opts.tools;
-    if (effectiveEnableThinking != null)
-      body.enable_thinking = effectiveEnableThinking;
+    body.thinking = {
+      type: "enabled",
+      effort: effectiveEnableThinking ? "high" : "low",
+    };
 
     let result: { status: number; body: string };
     try {

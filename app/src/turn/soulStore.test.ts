@@ -6,6 +6,9 @@ vi.mock("../db/repo/soulRepo", () => ({
   loadSoulState: vi.fn(),
 }));
 
+vi.mock("../db/repo/sharedMemoryRepo", () => ({ listRecent: vi.fn() }));
+
+import { listRecent } from "../db/repo/sharedMemoryRepo";
 import { createSoulStore } from "./soulStore";
 import { upsertSoulState, loadSoulState } from "../db/repo/soulRepo";
 
@@ -41,6 +44,7 @@ function baseSoulState(): SoulState {
 }
 
 beforeEach(() => {
+  vi.mocked(listRecent).mockReset().mockResolvedValue([]);
   upsertMock.mockReset();
   loadMock.mockReset();
   upsertMock.mockResolvedValue(undefined);
@@ -72,6 +76,30 @@ describe("soulStore.load()", () => {
     expect(soul).toEqual(saved);
     // no upsert when row already exists
     expect(upsertMock).not.toHaveBeenCalled();
+  });
+
+  it("loads the three latest shared moments with the newest narrative last", async () => {
+    loadMock.mockResolvedValueOnce(baseSoulState());
+    vi.mocked(listRecent).mockResolvedValueOnce([3, 2, 1].map((day) => ({
+      timestampISO: `2026-01-0${day}T00:00:00Z`,
+      songTitle: `Song ${day}`,
+      tags: ["#雨天"],
+      narrative: `Moment ${day}`,
+    })));
+
+    const soul = await createSoulStore().load();
+    expect(listRecent).toHaveBeenCalledWith(3);
+    expect(soul.shared_memory.map((m) => m.significance)).toEqual([
+      "Moment 1", "Moment 2", "Moment 3",
+    ]);
+    expect(soul.shared_memory[2]).toMatchObject({ song_id: "Song 3", context: "#雨天" });
+  });
+
+  it("keeps the saved mood when shared memories are unavailable", async () => {
+    const saved = baseSoulState();
+    loadMock.mockResolvedValueOnce(saved);
+    vi.mocked(listRecent).mockRejectedValueOnce(new Error("read failed"));
+    await expect(createSoulStore().load()).resolves.toEqual(saved);
   });
 
   it("uses provided agentId", async () => {

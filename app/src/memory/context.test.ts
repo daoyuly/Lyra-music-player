@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { getMemoryContext, setMemoryContext } from "./context";
+import { getRelevantFacts, getMemoryContext, setMemoryContext } from "./context";
 import { EMPTY_MEMORY } from "./parser";
 import type { ParsedMemory, Fact } from "./types";
 
@@ -27,29 +27,46 @@ describe("setMemoryContext / getMemoryContext", () => {
     expect(ctx.topFacts).toEqual([]);
   });
 
-  it("sorts facts by n × confidence descending and slices to topN=5", () => {
+  it("ranks facts by confidence and logarithmic support and slices to topN=5", () => {
     const facts = [
-      makeFact(["#a"], "low score", 1, 0.1),    // score: 0.1
-      makeFact(["#b"], "high score", 10, 0.9),   // score: 9.0
-      makeFact(["#c"], "mid score", 5, 0.5),     // score: 2.5
-      makeFact(["#d"], "med-high", 4, 0.8),      // score: 3.2
-      makeFact(["#e"], "just ok", 3, 0.6),       // score: 1.8
-      makeFact(["#f"], "extra", 2, 0.7),         // score: 1.4
+      makeFact(["#a"], "low score", 1, 0.1),
+      makeFact(["#b"], "high score", 10, 0.9),
+      makeFact(["#c"], "mid score", 5, 0.5),
+      makeFact(["#d"], "med-high", 4, 0.8),
+      makeFact(["#e"], "just ok", 3, 0.6),
+      makeFact(["#f"], "extra", 2, 0.7),
     ];
     setMemoryContext(makeMemory(facts));
     const ctx = getMemoryContext();
     expect(ctx.topFacts).toHaveLength(5);
-    // First should be highest score: #b (9.0)
     expect(ctx.topFacts[0].conclusion).toBe("high score");
-    // Second: #d (3.2)
     expect(ctx.topFacts[1].conclusion).toBe("med-high");
-    // Third: #c (2.5)
     expect(ctx.topFacts[2].conclusion).toBe("mid score");
-    // Fourth: #e (1.8)
     expect(ctx.topFacts[3].conclusion).toBe("just ok");
-    // Fifth: #f (1.4)
     expect(ctx.topFacts[4].conclusion).toBe("extra");
-    // Excluded: #a (0.1)
+  });
+
+  it("retrieves scene aliases from beyond the default five without leaking fallback facts", () => {
+    const gym = makeFact(["#活动:运动"], "摇滚", 500, 0.9);
+    const rain = makeFact(["#天气:雨天"], "轻爵士", 1, 0.6);
+    const commute = makeFact(["#活动：通勤"], "民谣", 1, 0.6);
+    setMemoryContext(makeMemory([...Array(5).fill(gym), rain, commute]));
+    expect(getMemoryContext().topFacts).not.toContain(rain);
+    expect(getMemoryContext("今天下雨了").topFacts[0]).toEqual(rain);
+    expect(getRelevantFacts("今天下雨了")).toEqual([rain]);
+    expect(getRelevantFacts("通勤路上")).toEqual([commute]);
+    expect(getRelevantFacts("天气")).toEqual([]);
+    expect(getRelevantFacts("")).toEqual([]);
+    expect(getMemoryContext("跑步").topFacts[0]).toEqual(gym);
+  });
+
+  it("discounts old observations even with high support", () => {
+    const old = makeFact(["#状态:专注"], "旧", 500, 0.9);
+    old.lastVerifiedISO = "2020-01-01";
+    const recent = makeFact(["#状态:专注"], "新", 2, 0.8);
+    recent.lastVerifiedISO = new Date().toISOString().slice(0, 10);
+    setMemoryContext(makeMemory([old, recent]), 1);
+    expect(getRelevantFacts("学习")).toEqual([recent]);
   });
 
   it("respects custom topN parameter", () => {

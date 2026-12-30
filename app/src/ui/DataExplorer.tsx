@@ -1,3 +1,4 @@
+import { isWindows } from "../lib/platform";
 // DataExplorer — full-screen read-only view of every persisted Lyra state.
 // Opened via Cmd+Shift+D. Purely for observability; nothing here mutates.
 
@@ -34,10 +35,13 @@ import type { AgentRun } from "../db/repo/agentRunsRepo";
 import * as productEventsRepo from "../db/repo/productEventsRepo";
 import type { ProductEvent } from "../db/repo/productEventsRepo";
 import * as playbackEventsRepo from "../db/repo/playbackEventsRepo";
-import { PLAYBACK_COOLDOWN_MS, sameRecording, type PlaybackEvent } from "../turn/playbackHistory";
+import { HOUR_MS, sameRecording, type PlaybackEvent } from "../turn/playbackHistory";
 import { countDistinctRecordings } from "../turn/recommendationPolicy";
 
+import { ListeningSummaryPanel } from "./ListeningSummaryPanel";
+
 type TabId =
+  | "listening_summary"
   | "playback"
   | "turns"
   | "soul"
@@ -57,6 +61,7 @@ type TabId =
 
 const TABS: { id: TabId; label: string }[] = [
   { id: "playback", label: "播放记录" },
+  { id: "listening_summary", label: "收听汇总" },
   { id: "agent_runtime", label: "Agent runtime" },
   { id: "product_events", label: "产品埋点" },
   { id: "turns", label: "对话回合" },
@@ -143,7 +148,7 @@ export function DataExplorer({
           Data Explorer
         </h2>
         <span style={{ marginLeft: "1rem", opacity: 0.5, fontSize: "0.8rem" }}>
-          Cmd+Shift+D · read-only · Esc to close
+          {isWindows() ? "Ctrl+Shift+D · 只读 · Esc 关闭" : "Cmd+Shift+D · read-only · Esc to close"}
         </span>
         <button
           onClick={onClose}
@@ -204,6 +209,7 @@ export function DataExplorer({
           padding: "1rem 1.5rem",
         }}
       >
+        {tab === "listening_summary" && <ListeningSummaryPanel />}
         {tab === "playback" && (
           <PlaybackLogPanel expandedId={expandedRowId} onToggle={toggleRow} />
         )}
@@ -332,7 +338,7 @@ function PlaybackLogPanel({ expandedId, onToggle }: PanelProps) {
         const now = Date.now();
         const [events, recent] = await Promise.all([
           playbackEventsRepo.listRecent(200),
-          playbackEventsRepo.listSince(now - PLAYBACK_COOLDOWN_MS),
+          playbackEventsRepo.listSince(now - HOUR_MS),
         ]);
         const songIds = Array.from(
           new Set(events.map((e) => e.identity.trackId)),
@@ -376,7 +382,7 @@ function PlaybackLogPanel({ expandedId, onToggle }: PanelProps) {
       {rows.map((r, i) => {
         const { event, turn } = r;
         const repeat = rows.slice(i + 1).some(({ event: older }) =>
-          event.startedAt - older.startedAt < PLAYBACK_COOLDOWN_MS &&
+          event.startedAt - older.startedAt < HOUR_MS &&
           sameRecording(event.identity, older.identity),
         );
         const query = turn?.user_utterance.content;

@@ -1,3 +1,4 @@
+import { isWindows } from "../lib/platform";
 import { useEffect, useMemo, useState } from "react";
 import { ambientColor, type PAD } from "../lib/color";
 
@@ -29,7 +30,7 @@ export function AmbientBackground({
   return (
     <div
       data-testid="ambient-surface"
-      className="lyra-ambient"
+      className={isWindows() ? "lyra-ambient win-ambient" : "lyra-ambient"}
       style={
         {
           backgroundColor: bg,

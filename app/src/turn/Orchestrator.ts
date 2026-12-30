@@ -1,11 +1,13 @@
 import type { DialogueTurn, LibraryTrack, PAD, CurrentEmotion } from "../types";
 import type { EmotionAgent } from "../agents/EmotionAgent";
 import type { CompanionAgent } from "../agents/CompanionAgent";
-import type { LibraryAgent, PrefilterRank } from "../agents/LibraryAgent";
+import type { EndReason, ListeningMeter, StartSource } from "./listeningMeter";
+import { namedRequest, type LibraryAgent, type PrefilterRank } from "../agents/LibraryAgent";
 import type { SoulState } from "../types";
 import { foldReactionEvents, computeEmotionDelta } from "./reactionCapture";
 import type { ReactionEvent } from "./reactionCapture";
-import { getMemoryContext } from "../memory/context";
+import { libraryContentRevision } from "../library/libraryScan";
+import { getMemoryContext, memoryRevision } from "../memory/context";
 import { detectSalientMoment } from "../moments/salient";
 import { currentTagsFor } from "./currentTags";
 import { insertSharedMemory } from "../db/repo/sharedMemoryRepo";
@@ -19,6 +21,7 @@ import type { ToolContextFactory } from "./toolContextFactory";
 import type { TurnCancellationManager } from "./turnCancellation";
 import type { AgentRunSink } from "./agentRunSink";
 import { parseIntent } from "../agents/intentParser";
+import { inferLocalEmotion } from "../agents/localEmotion";
 import { inferShift } from "../agents/shiftLogic";
 import type { ActiveIntent } from "../db/repo/activeIntentRepo";
 import * as productEventsRepo from "../db/repo/productEventsRepo";
@@ -72,11 +75,14 @@ export type OrchestratorState =
 export type OrchestratorDeps = {
   emotion: EmotionAgent;
   companion: CompanionAgent;
-  library: Pick<LibraryAgent, "rankCandidates">;
+  library: Pick<LibraryAgent, "rankCandidates"> & Partial<Pick<LibraryAgent, "rankLocalCandidates">>;
+  modelAvailable?: boolean;
+  consentSignal?: (scope: "caption" | "show" | "proactive") => AbortSignal;
   soulStore: SoulStore;
   turnRepo: {
     insertTurn(t: DialogueTurn): Promise<void>;
     updateTurn?(t: DialogueTurn): Promise<void>;
+    setRationale?(id: string, rationale: string): Promise<void>;
     setTurnLatency?(id: string, ms: number): Promise<void>;
   };
   audio: {
@@ -88,6 +94,7 @@ export type OrchestratorDeps = {
     stop(): Promise<void>;
   };
   playbackHistoryRepo?: PlaybackHistoryRepo;
+  meter?: ListeningMeter;
   /** Optional perception event bus — if provided, Orchestrator emits
    * input_submit / skip / complete events for the aggregator. */
   eventBus?: EventBus;
@@ -159,6 +166,10 @@ export type OrchestratorDeps = {
 
 const ZERO_PAD: PAD = { p: 0, a: 0, d: 0 };
 
+// A matching track alone is not evidence of accepting a proactive offer:
+// with a one-track library even a new, unrelated request may choose it.
+const ACCEPT_OFFER = /^(?:好[的啊呀吧]?|可以|行|嗯|听听看|放吧|就这首|来吧|yes|ok(?:ay)?)[!！。.]?$/i;
+
 const PREVIOUS_SONG = "(?:上一首|前一首|(?:刚才|剛才|刚刚|剛剛)那首|这首|這首)(?:歌)?";
 const REPLAY_COMMAND = new RegExp(
   `^(?:(?:重播|重放|重新(?:播放|播|放|听|聽))(?:${PREVIOUS_SONG})?|` +
@@ -207,11 +218,13 @@ export class Orchestrator {
     shift: "接住" | "点燃" | "陪着" | "打断";
     padAtTime: PAD;
     startedAt: number;
+    listenedMs?: number;
   } | null = null;
   private readonly random: () => number;
   /** Rank in the background, but apply the cooldown at the actual selection time. */
   private preparedRanking: { key: string; ranked: RankedCandidate[]; at: number } | null = null;
   private rankingEpoch = 0;
+  private explainingTurn: DialogueTurn | null = null;
   private prepareTask: Promise<void> | null = null;
   /** Sticky listening intent (e.g. 粤语). Loaded lazily from activeIntentRepo. */
   private activeIntent: ActiveIntent | null = null;
@@ -270,6 +283,10 @@ export class Orchestrator {
     this.perceptionSignals = signals;
   }
 
+  isInShow(): boolean {
+    return this.show !== null;
+  }
+
   getState(): OrchestratorState {
     return this.state;
   }
@@ -290,10 +307,17 @@ export class Orchestrator {
     return command;
   }
 
-  private startAudio(turn: DialogueTurn, song: LibraryTrack, ownsPlayback: () => boolean): Promise<boolean> {
+  private startAudio(
+    turn: DialogueTurn, song: LibraryTrack, ownsPlayback: () => boolean, source: StartSource,
+  ): Promise<boolean> {
     return this.queueAudio(async () => {
       if (!ownsPlayback()) return false;
-      const id = await this.deps.audio.playFile(song.path, song.duration_ms ?? null);
+      let id;
+      try {
+        id = await this.deps.audio.playFile(song.path, song.duration_ms ?? null);
+      } catch (cause) {
+        throw new Error("无法播放，请换曲或重新选择目录", { cause });
+      }
       void this.playbackHistory.recordStart(turn.id, song, (this.deps.clock ?? Date.now)());
       if (!ownsPlayback()) {
         // Native playback may have started before cancellation reached us. No
@@ -301,10 +325,24 @@ export class Orchestrator {
         await this.deps.audio.stop().catch(() => {});
         return false;
       }
+      if (typeof id === "number") this.deps.meter?.start(id, turn.id, song, source);
       this.playbackId = id;
       this.lastStartedSong = song;
       return true;
     });
+  }
+
+  async checkpointListening(): Promise<void> {
+    await this.deps.meter?.checkpoint();
+  }
+
+  private async finishListening(reason: EndReason): Promise<void> {
+    const snapshot = await this.deps.meter?.checkpoint(reason);
+    if (!snapshot || snapshot.turnId !== this.currentTurn?.id) return;
+    this.onListenProgress(snapshot.listenedMs);
+    if (this.currentShiftMeta?.turnId === snapshot.turnId) {
+      this.currentShiftMeta.listenedMs = snapshot.listenedMs;
+    }
   }
 
   private stopAudio(): Promise<void> {
@@ -322,6 +360,8 @@ export class Orchestrator {
     const intent = this.continuationIntent();
     const c = intent?.constraints;
     return [
+      memoryRevision(),
+      libraryContentRevision(),
       bucket(emotion.pad.p),
       bucket(emotion.pad.a),
       bucket(emotion.pad.d),
@@ -334,8 +374,9 @@ export class Orchestrator {
     ].join("|");
   }
 
-  /** Drop prepared metadata after a new command, intent, or library reload. */
+  /** Cancel in-flight playback work for a new command. Rescans only change the cache key. */
   invalidateLibraryRanking(): void {
+    this.explainingTurn = null;
     this.rankingEpoch++;
     this.preparedRanking = null;
     this.prepareTask = null;
@@ -347,7 +388,8 @@ export class Orchestrator {
     key: string,
   ): Promise<RankedCandidate[] | null> {
     const epoch = this.rankingEpoch;
-    const ranked = await this.deps.library.rankCandidates(
+    const { library } = this.deps;
+    const ranked = await (library.rankLocalCandidates ?? library.rankCandidates).call(library,
       target,
       emotion.pad,
       Infinity,
@@ -428,9 +470,10 @@ export class Orchestrator {
     const now = (this.deps.clock ?? Date.now)();
     const ranked = this.getPreparedRanking(key, now) ?? await this.rankContinuation(target, emotion, key);
     if (!ranked || epoch !== this.rankingEpoch) return null;
-    const recent = await this.playbackHistory.recentAt((this.deps.clock ?? Date.now)());
+    const selectedAt = (this.deps.clock ?? Date.now)();
+    const recent = await this.playbackHistory.recentAt(selectedAt);
     if (epoch !== this.rankingEpoch) return null;
-    return chooseRecommendations(ranked, recent, { draw: this.random(), limit: 1 });
+    return chooseRecommendations(ranked, recent, { now: selectedAt, draw: this.random(), limit: 1 });
   }
 
   private async recommend(
@@ -441,11 +484,17 @@ export class Orchestrator {
     used: readonly LibraryTrack[] = [],
   ): Promise<RecommendationSelection> {
     const rankBy: PrefilterRank = "blended";
-    const ranked = await this.deps.library.rankCandidates(target, pad, Infinity, undefined, intent, rankBy);
-    const recent = await this.playbackHistory.recentAt((this.deps.clock ?? Date.now)());
+    const { library } = this.deps;
+    const local = workflow === "dialogue" && library.rankLocalCandidates;
+    const ranked = local
+      ? await local.call(library, target, pad, Infinity, undefined, intent, "blended")
+      : await library.rankCandidates(target, pad, Infinity, undefined, intent, rankBy);
+    const selectedAt = (this.deps.clock ?? Date.now)();
+    const recent = await this.playbackHistory.recentAt(selectedAt);
     const result = chooseRecommendations(ranked, recent, {
+      now: selectedAt,
       draw: this.random(),
-      limit: workflow === "show" ? 30 : 8,
+      limit: local ? 1 : workflow === "show" ? 30 : 8,
       includeLowerScores: workflow === "show",
       exclude: used.map(playbackIdentity),
     });
@@ -461,6 +510,8 @@ export class Orchestrator {
       reason: result.reason,
       available: result.available,
       pool_size: result.poolSize,
+      draw_pool_size: result.drawPoolSize,
+      draw_score_range: result.drawScoreRange,
       unique_recordings_last_hour: result.hourlyUniqueRecordings,
     }).catch(() => {});
   }
@@ -638,19 +689,16 @@ export class Orchestrator {
     userUtterance: string,
     modality: "text" | "voice",
     epoch: number,
+    t0: number,
+    accepted?: { song: LibraryTrack; rationale: string },
   ): Promise<void> {
     const { companion, soulStore, turnRepo } = this.deps;
     const clock = this.deps.clock ?? Date.now;
     const idGen = this.deps.idGen ?? (() => crypto.randomUUID());
 
-    // Sprint 11: end-to-end turn latency — from entering runTurnWithEmotion
-    // (which the caller enters immediately after user input) through the
-    // moment audio.playFile resolves. Recorded via a best-effort UPDATE
-    // so a failing write never blocks the turn.
-    const t0 = performance.now();
-
-    const soul = await soulStore.load();
-
+    const local = !!this.deps.library.rankLocalCandidates;
+    let explainAfterStart = false;
+    let evidence: string | undefined;
     await this.ensureActiveIntentLoaded();
     const ownsPlayback = () => this.rankingEpoch === epoch;
     if (!ownsPlayback()) return;
@@ -669,7 +717,13 @@ export class Orchestrator {
     };
 
     const lastSong = this.lastStartedSong;
-    if (lastSong && explicitlyRepeats(userUtterance)) {
+    if (accepted) {
+      song = accepted.song;
+      chosen = {
+        song_id: song.id, rationale: accepted.rationale, target_profile: pseudoTarget,
+        needed_shift: "陪着",
+      };
+    } else if (lastSong && explicitlyRepeats(userUtterance)) {
       song = lastSong;
       chosen = {
         song_id: song.id, target_profile: "重播上一首", rationale: "再听一遍。",
@@ -677,7 +731,7 @@ export class Orchestrator {
       };
     } else {
       const selection = await this.recommend(
-        pseudoTarget,
+        local ? userUtterance : pseudoTarget,
         emotion.pad,
         this.activeIntent ?? undefined,
         "dialogue",
@@ -694,31 +748,46 @@ export class Orchestrator {
         return;
       }
 
-      const ctx = await this.buildCompanionContext(candidates.map((c) => c.id));
-      if (!ownsPlayback()) return;
-      chosen = await companion.choose({
-        userUtterance,
-        currentEmotion: emotion,
-        soul,
-        candidates,
-        handoff: "user-spoke",
-        ...(lastSong ? { lastSong } : {}),
-        candidateEvidence: new Map(selection.choices.map((c) => [c.track.id, c.evidence ?? ""])),
-        ...ctx,
-      });
-      if (!ownsPlayback()) return;
+      if (local) {
+        song = candidates[0];
+        const signals = this.perceptionSignals;
+        evidence = selection.choices[0].evidence;
+        chosen = {
+          song_id: song.id, target_profile: pseudoTarget,
+          rationale: "先听听这首。",
+          needed_shift: inferShift(emotion.pad, emotion.confidence, signals.isBlurred,
+            signals.skipRatio, signals.inputHesitation),
+        };
+        explainAfterStart = this.deps.modelAvailable !== false && typeof companion.explain === "function";
+      } else {
+        // Compatibility for rankers that only support model-assisted selection.
+        const soul = await soulStore.load();
+        const ctx = await this.buildCompanionContext(candidates.map((c) => c.id), pseudoTarget);
+        if (!ownsPlayback()) return;
+        chosen = await companion.choose({
+          userUtterance,
+          currentEmotion: emotion,
+          soul,
+          candidates,
+          handoff: "user-spoke",
+          ...(lastSong ? { lastSong } : {}),
+          candidateEvidence: new Map(selection.choices.map((c) => [c.track.id, c.evidence ?? ""])),
+          ...ctx,
+        });
+        if (!ownsPlayback()) return;
 
-      // Companion LLM may clear sticky intent when IntentParser missed the cue.
-      if (chosen.verbal_intent === "clear_intent") {
-        await this.setActiveIntent(null);
-        void productEventsRepo
-          .record("active_intent_cleared", { via: "companion_verbal_intent" })
-          .catch(() => {});
-      }
+        // Companion LLM may clear sticky intent when IntentParser missed the cue.
+        if (chosen.verbal_intent === "clear_intent") {
+          await this.setActiveIntent(null);
+          void productEventsRepo
+            .record("active_intent_cleared", { via: "companion_verbal_intent" })
+            .catch(() => {});
+        }
 
-      song = candidates.find((c) => c.id === chosen.song_id) ?? candidates[0];
-      if (song.id !== chosen.song_id) {
-        chosen = { ...chosen, song_id: song.id, rationale: "从当前符合条件的曲目里挑了一首。" };
+        song = candidates.find((c) => c.id === chosen.song_id) ?? candidates[0];
+        if (song.id !== chosen.song_id) {
+          chosen = { ...chosen, song_id: song.id, rationale: "从当前符合条件的曲目里挑了一首。" };
+        }
       }
     }
 
@@ -757,7 +826,10 @@ export class Orchestrator {
 
     if (!ownsPlayback()) return;
     await turnRepo.insertTurn(turn);
-    if (!await this.startAudio(turn, song, ownsPlayback) || !ownsPlayback()) return;
+    const source = accepted ? "accepted"
+      : lastSong && explicitlyRepeats(userUtterance) ? "replay"
+      : namedRequest(userUtterance)?.(song) ? "named" : "request";
+    if (!await this.startAudio(turn, song, ownsPlayback, source) || !ownsPlayback()) return;
 
     // Sprint 11: fire-and-forget latency write. The chained UPDATE isn't in
     // the critical path — user sees the song already; we just record the
@@ -776,8 +848,38 @@ export class Orchestrator {
       void this.setActiveIntent(null);
     }
 
+    this.explainingTurn = explainAfterStart ? turn : null;
     this.emit({ kind: "playing", turn, song });
     this.schedulePrepareNext();
+    if (explainAfterStart) {
+      void this.explainPlayingSong(turn, song, evidence).catch(error => {
+        lyraLog("companion", "warn", "Local recommendation retained", { code: classifyError(error) });
+      }).finally(() => {
+        if (this.explainingTurn === turn) this.explainingTurn = null;
+      });
+    }
+  }
+
+  private async explainPlayingSong(turn: DialogueTurn, song: LibraryTrack, evidence?: string): Promise<void> {
+    // Completion clears this token before awaiting the next ranking. A late
+    // note must not replace the turn while playback ownership is being checked.
+    const grant = this.deps.consentSignal?.("caption");
+    if (grant?.aborted) return;
+    const current = () => !grant?.aborted && this.explainingTurn === turn && this.currentTurn === turn;
+    if (!current()) return;
+    const profiles = await this.deps.trackProfilesRepo?.getBatch([song.id]).catch(() => undefined);
+    if (!current()) return;
+    const rationale = (await this.deps.companion.explain({
+      userUtterance: turn.user_utterance.content,
+      candidates: [song],
+      candidateProfiles: profiles,
+      candidateEvidence: new Map([[song.id, evidence ?? ""]]),
+    })).trim();
+    if (!rationale || !current() || this.state.kind !== "playing") return;
+    const updated = { ...turn, agent_response: { ...turn.agent_response, rationale } };
+    this.currentTurn = updated;
+    this.emit({ ...this.state, turn: updated });
+    await this.deps.turnRepo.setRationale?.(turn.id, rationale);
   }
 
   /**
@@ -790,6 +892,7 @@ export class Orchestrator {
     song: LibraryTrack,
     rationale: string,
   ): void {
+    void productEventsRepo.record("proactive_offered", { kind: intent.kind }).catch(() => {});
     this.emit({ kind: "proactive-pending", intent, song, rationale });
   }
 
@@ -798,6 +901,8 @@ export class Orchestrator {
    * Does NOT play audio. No-ops when busy, library empty, or selection fails.
    */
   async fulfillProactive(intent: ProactiveIntent): Promise<void> {
+    const grant = this.deps.consentSignal?.("proactive");
+    if (this.deps.modelAvailable === false || grant?.aborted) return;
     const stateAtStart = this.state;
     const kind = this.state.kind;
     if (
@@ -844,7 +949,8 @@ export class Orchestrator {
         confidence: 0.2,
         source: "emotion-agent-inferred",
       };
-      const ctx = await this.buildCompanionContext(candidates.map((c) => c.id));
+      const ctx = await this.buildCompanionContext(candidates.map((c) => c.id), pseudoTarget);
+      if (grant?.aborted) return;
       const chosen = await companion.choose({
         userUtterance: "",
         currentEmotion: emotion,
@@ -859,7 +965,7 @@ export class Orchestrator {
         console.warn(`[lyra] fulfillProactive: companion chose missing song_id=${chosen.song_id}`);
         return;
       }
-      if (this.state === stateAtStart) this.startProactiveIntent(intent, song, chosen.rationale);
+      if (!grant?.aborted && this.state === stateAtStart) this.startProactiveIntent(intent, song, chosen.rationale);
     } catch (err) {
       console.warn("[lyra] fulfillProactive failed:", err);
     } finally {
@@ -989,18 +1095,29 @@ export class Orchestrator {
 
       phase = "emotion";
       lyraLog("turn", "info", "phase", { diagId, phase: "emotion" });
-      const emotion = await emotionAgent.analyze({ userUtterance: text });
+      const emotion = this.deps.library.rankLocalCandidates
+        ? inferLocalEmotion(text, this.currentTurn?.current_emotion.pad ?? ZERO_PAD)
+        : await emotionAgent.analyze({ userUtterance: text });
       if (epoch !== this.rankingEpoch) return;
       const blended = blendEmotionWithBias(emotion, this.perceptionBias);
 
       phase = "finalize";
       lyraLog("turn", "info", "phase", { diagId, phase: "finalize" });
+      if (this.playbackId !== undefined) {
+        await this.finishListening("skip");
+        if (epoch !== this.rankingEpoch) return;
+        this.pendingEvents.push({ kind: "skip" });
+        this.recordShiftFeedback("skip");
+        await this.stopAudio();
+        if (epoch !== this.rankingEpoch) return;
+      }
       await this.finalisePreviousTurn(text, blended.pad);
       if (epoch !== this.rankingEpoch) return;
 
       phase = "companion";
       lyraLog("turn", "info", "phase", { diagId, phase: "companion" });
-      await this.runTurnWithEmotion(blended, text, "text", epoch);
+      await this.runTurnWithEmotion(blended, text, "text", epoch, t0,
+        currentState.kind === "proactive-pending" && ACCEPT_OFFER.test(trimmed) ? currentState : undefined);
 
       lyraLog("turn", "info", "ok", {
         diagId,
@@ -1046,6 +1163,7 @@ export class Orchestrator {
    *  companion.choose call sites need. Keeps the two paths in sync. */
   private async buildCompanionContext(
     candidateIds: string[],
+    query: string,
   ): Promise<{
     livingPortrait: string | undefined;
     topFacts: import("../memory/types").Fact[] | undefined;
@@ -1062,7 +1180,7 @@ export class Orchestrator {
     activeIntent: ActiveIntent | null;
   }> {
     await this.ensureActiveIntentLoaded();
-    const { livingPortrait, topFacts, emotionTimeline } = getMemoryContext();
+    const { livingPortrait, topFacts, emotionTimeline } = getMemoryContext(query);
     const candidateFeatures = await (this.deps.libraryFeaturesRepo
       ?.getBatch(candidateIds)
       .catch(() => undefined));
@@ -1097,7 +1215,7 @@ export class Orchestrator {
         recommendedShift: meta.shift,
         userAction,
         padAtTime: meta.padAtTime,
-        timeToActionMs: Math.max(0, now - meta.startedAt),
+        timeToActionMs: meta.listenedMs ?? Math.max(0, now - meta.startedAt),
         timestamp: now,
       })
       .catch((err) => console.warn("[lyra] shiftFeedback insert failed:", err));
@@ -1106,6 +1224,12 @@ export class Orchestrator {
   /** User skipped the song. Fold skip event into current turn. */
   async onSkip(): Promise<void> {
     this.invalidateLibraryRanking();
+    const epoch = this.rankingEpoch;
+    this.playbackId = undefined;
+    if (this.deps.meter) {
+      await this.finishListening("skip");
+      if (epoch !== this.rankingEpoch) return;
+    }
     // Emit perception skip event (best-effort, optional bus).
     try {
       const clock = this.deps.clock ?? Date.now;
@@ -1138,9 +1262,14 @@ export class Orchestrator {
     if (playbackId !== undefined && playbackId !== this.playbackId) return;
     if (this.state.kind !== "playing" || !this.currentTurn) return;
     this.playbackId = undefined;
+    this.explainingTurn = null;
     const playingTurn = this.currentTurn;
     const epoch = this.rankingEpoch;
     const ownsPlayback = () => epoch === this.rankingEpoch && this.currentTurn === playingTurn;
+    if (this.deps.meter) {
+      await this.finishListening("completed");
+      if (!ownsPlayback()) return;
+    }
     const completedShow = this.show;
 
     if (completedShow) {
@@ -1250,7 +1379,7 @@ export class Orchestrator {
         emotion_delta: ZERO_PAD,
       };
 
-      if (!await this.startAudio(turn, song, ownsPlayback) || !ownsPlayback()) return;
+      if (!await this.startAudio(turn, song, ownsPlayback, "continuation") || !ownsPlayback()) return;
 
       this.currentShiftMeta = {
         turnId,
@@ -1374,12 +1503,15 @@ export class Orchestrator {
 
   private async startShow(topic: string, guestName: string): Promise<void> {
     const trimmed = topic.trim();
-    if (!trimmed) {
-      this.emit({ kind: "error", message: "给这期一个题目" });
-      return;
-    }
-    if (!this.deps.showAgent) {
-      this.emit({ kind: "error", message: "节目还没接上" });
+    const grant = this.deps.consentSignal?.("show");
+    if (!trimmed || !this.deps.showAgent || grant?.aborted) {
+      const message = !trimmed ? "给这期一个题目"
+        : this.deps.modelAvailable === false ? "请先在设置中配置模型，再开始节目。"
+        : grant?.aborted ? "请先在设置中授权节目。" : "节目还没接上";
+      // Rejected show commands leave playback, keyboard controls and auto-advance intact.
+      this.emit(this.state.kind === "playing"
+        ? { ...this.state, aside: message }
+        : { kind: "error", message });
       return;
     }
 
@@ -1392,9 +1524,16 @@ export class Orchestrator {
     this.showContinuationIntent = null;
     this.showRewriteTask = null;
     this.startingShowEpoch = epoch;
+    const onRevoke = () => this.endShow();
+    grant?.addEventListener("abort", onRevoke, { once: true });
+    let sessionStarted = false;
     this.emit({ kind: "thinking", user_utterance: `/show ${trimmed}` });
 
     try {
+      if (this.deps.meter) {
+        await this.finishListening("stop");
+        if (!ownsStart()) return;
+      }
       await this.stopAudio().catch(() => {});
       if (!ownsStart()) return;
       await this.finalisePreviousTurn(trimmed);
@@ -1427,10 +1566,13 @@ export class Orchestrator {
         closed,
         close,
       };
+      sessionStarted = true;
+      void closed.then(() => grant?.removeEventListener("abort", onRevoke));
       this.emitShowTalk();
     } catch (err) {
       if (ownsStart()) this.emit({ kind: "error", message: userFacingErrorMessage(err) });
     } finally {
+      if (!sessionStarted) grant?.removeEventListener("abort", onRevoke);
       if (this.startingShowEpoch === epoch) this.startingShowEpoch = null;
     }
   }
@@ -1561,10 +1703,12 @@ export class Orchestrator {
     continuing = false,
     toneOffset = 0,
   ): Promise<ShowBeat[]> {
-    const ctx = await this.buildCompanionContext(candidates.map((song) => song.id));
+    const grant = this.deps.consentSignal?.("show");
+    const ctx = await this.buildCompanionContext(candidates.map((song) => song.id), [topic, steer].join(" "));
     const clock = this.deps.clock ?? Date.now;
     const weather = (await this.deps.readWeather?.()) ?? null;
     const songs = candidates.map((song) => this.showCandidate(song, ctx.candidateProfiles));
+    grant?.throwIfAborted();
     const beats = await this.deps.showAgent!.write({
       topic,
       guestName,
@@ -1581,6 +1725,7 @@ export class Orchestrator {
       })),
       candidates: songs,
     });
+    grant?.throwIfAborted();
     if (beats.length === 0 || !this.deps.showBoundary) return beats;
     try {
       return await this.deps.showBoundary.color({ topic, beats, songs, toneOffset });
@@ -1673,7 +1818,7 @@ export class Orchestrator {
     this.startingShowBeat = beat;
     try {
       await this.deps.turnRepo.insertTurn(turn);
-      if (!await this.startAudio(turn, song, ownsPlayback) || !ownsPlayback()) return;
+      if (!await this.startAudio(turn, song, ownsPlayback, session.beatIndex === 0 ? "show" : "continuation") || !ownsPlayback()) return;
     } catch (error) {
       if (ownsPlayback()) this.emit({ kind: "error", message: userFacingErrorMessage(error) });
       return;

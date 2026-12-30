@@ -1,3 +1,6 @@
+import { isWindows } from "../lib/platform";
+import { DB_URL, invalidateDb } from "../db/client";
+import { revokeAllConsent } from "../privacy/consent";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 
@@ -30,5 +33,14 @@ export async function exportAllData(): Promise<{ path: string; size: number }> {
  * The caller is responsible for the double-confirm guard before calling this.
  */
 export async function wipeAllData(): Promise<void> {
-  await invoke("data_wipe");
+  await revokeAllConsent();
+  // Windows cannot unlink a database while the plugin holds an open handle.
+  const windows = isWindows();
+  if (windows) await invoke("plugin:sql|close", { db: DB_URL });
+  try {
+    await invoke("data_wipe");
+  } catch (error) {
+    if (windows) invalidateDb();
+    throw error;
+  }
 }

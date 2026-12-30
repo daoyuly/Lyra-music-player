@@ -43,3 +43,18 @@ describe("AirDesk", () => {
     expect(air).toHaveBeenCalledWith(task);
   });
 });
+
+it("does not carry a sleeping bulletin into a new voice grant", () => {
+  let grant = new AbortController();
+  const air = vi.fn(async () => {});
+  const desk = new AirDesk(air, () => at(23), () => grant.signal);
+  desk.post(taskBulletin("old")!);
+  grant.abort();
+  desk.post(taskBulletin("denied")!);
+  grant = new AbortController();
+  const fresh = taskBulletin("fresh")!;
+  desk.post(fresh);
+  desk.tick(at(6));
+  expect(air).toHaveBeenCalledTimes(1);
+  expect(air).toHaveBeenCalledWith(fresh);
+});

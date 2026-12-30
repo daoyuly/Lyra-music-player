@@ -9,11 +9,19 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+#[cfg(windows)]
+mod dpapi;
+#[cfg(windows)]
+const STORE: &str = "secrets.dpapi";
+#[cfg(not(windows))]
+const STORE: &str = "secrets.json";
 
 const SERVICE: &str = "com.daoyu.lyra";
 
@@ -51,7 +59,7 @@ pub fn get_secret(key: &str) -> Result<Option<String>, String> {
     if let Some(value) = store.get(key) {
         return Ok(value.clone());
     }
-    if dir_override().is_some() {
+    if !cfg!(target_os = "macos") || dir_override().is_some() {
         return Ok(None);
     }
     let imported = import_legacy(key)?;
@@ -72,21 +80,29 @@ pub fn delete_secret(key: &str) -> Result<(), String> {
 
 fn secrets_file() -> Result<PathBuf, String> {
     if let Some(dir) = dir_override() {
-        return Ok(dir.join("secrets.json"));
+        return Ok(dir.join(STORE));
     }
-    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(PathBuf::from(home)
-        .join("Library/Application Support")
-        .join(SERVICE)
-        .join("secrets.json"))
+    #[cfg(windows)]
+    let directory =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?);
+    #[cfg(not(windows))]
+    let directory = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
+        .join("Library/Application Support");
+    if !directory.is_absolute() {
+        return Err("Expected an absolute application data path".into());
+    }
+    Ok(directory.join(SERVICE).join(STORE))
 }
 
 fn load() -> Result<BTreeMap<String, Option<String>>, String> {
     let path = secrets_file()?;
-    if !path.exists() {
+    if !path.try_exists().map_err(|err| err.to_string())? {
         return Ok(BTreeMap::new());
     }
-    let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    let bytes = fs::read(&path).map_err(|err| err.to_string())?;
+    #[cfg(windows)]
+    let bytes = dpapi::unprotect(bytes)?;
+    let text = String::from_utf8(bytes).map_err(|err| err.to_string())?;
     if text.trim().is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -98,20 +114,22 @@ fn save(store: &BTreeMap<String, Option<String>>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let text = serde_json::to_string_pretty(store).map_err(|err| err.to_string())?;
-    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(store).map_err(|err| err.to_string())?;
+    #[cfg(windows)]
+    let bytes = dpapi::protect(bytes)?;
+    let tmp = path.with_file_name(format!("{STORE}.tmp"));
     {
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
         options.mode(0o600);
         let mut file = options.open(&tmp).map_err(|err| err.to_string())?;
-        file.write_all(text.as_bytes()).map_err(|err| err.to_string())?;
+        file.write_all(&bytes).map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
     }
     fs::rename(&tmp, &path).map_err(|err| err.to_string())?;
     #[cfg(unix)]
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .map_err(|err| err.to_string())?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -120,14 +138,7 @@ fn save(store: &BTreeMap<String, Option<String>>) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn import_legacy(account: &str) -> Result<Option<String>, String> {
     let output = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            SERVICE,
-            "-a",
-            account,
-            "-w",
-        ])
+        .args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"])
         .output()
         .map_err(|err| format!("read login keychain: {err}"))?;
     if output.status.code() == Some(44) {
@@ -141,8 +152,8 @@ fn import_legacy(account: &str) -> Result<Option<String>, String> {
         }
         return Err(detail.to_string());
     }
-    let mut password = String::from_utf8(output.stdout)
-        .map_err(|_| format!("secret {account} is not utf-8"))?;
+    let mut password =
+        String::from_utf8(output.stdout).map_err(|_| format!("secret {account} is not utf-8"))?;
     if password.ends_with('\n') {
         password.pop();
     }
@@ -173,6 +184,14 @@ mod tests {
         assert_eq!(get_secret(&key).unwrap(), None);
         set_secret(&key, "v1").unwrap();
         assert_eq!(get_secret(&key).unwrap().as_deref(), Some("v1"));
+        #[cfg(windows)]
+        {
+            let marker = "example-key-for-storage-test-212";
+            set_secret(&key, marker).unwrap();
+            let bytes = fs::read(secrets_file().unwrap()).unwrap();
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+            assert_eq!(get_secret(&key).unwrap().as_deref(), Some(marker));
+        }
         set_secret(&key, "v2").unwrap();
         assert_eq!(get_secret(&key).unwrap().as_deref(), Some("v2"));
         delete_secret(&key).unwrap();

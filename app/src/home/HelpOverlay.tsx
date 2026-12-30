@@ -1,3 +1,4 @@
+import { isWindows } from "../lib/platform";
 // HelpOverlay — /help modal. First-person voice: 面向用户默认「我」。
 // Opened by the /help slash command in HomeView.
 import { useEffect } from "react";
@@ -44,64 +45,48 @@ export function HelpOverlay({ open, onClose }: HelpOverlayProps) {
         <h2>与我相处的方式</h2>
 
         <section>
-          <h3 style={sectionTitle}>命令</h3>
-          <ul style={list}>
-            <li><code>/help</code> — 打开这份说明</li>
-            <li><code>/settings</code> — 密钥、曲库、梦时刻、感知开关</li>
-            <li><code>/stats</code> — LLM 调用与消耗</li>
-            <li><code>/explorer</code> — 数据浏览器（播放记录、Agent runtime、轮次、记忆、灵魂、显著性、LLM 用量…）</li>
-            <li><code>/week</code> — 打开我给你写的这一周的信（最近 7 天） · 若数据不足或我这周没写好，会展示一封短的道歉</li>
-            <li><code>/show 题目</code> — 我和一位嘉宾按这个题目做一期。台词由智谱念出来，念完再放歌，回车可以马上放。每一拍会按这首歌的资料，轮着带上欢快、幽默或悲伤。这一段播完我会接着编。<code>/show 嘉宾名 / 题目</code> 给嘉宾起名。中途再说一句，我改后面。<code>/show off</code> 结束这期</li>
-            <li><code>/reload-musics</code> — 清掉旧曲库记录，从设置里的曲库路径重新扫描 · 用在你重命名/搬动了歌曲之后</li>
-          </ul>
-          <p style={hint}>
-            <code>/settings</code> 里还有一个 <em>Pi Agent（实验性）</em> 开关 —— 打开后 EmotionAgent + CompanionAgent 会走带 tool calling / 事件流的新运行时，出问题关掉即回退。事件流可在 <code>/explorer</code> → Agent runtime 里查看。
-          </p>
-          <p style={hint}>
-            快捷键：<kbd>⌘=</kbd> 设置 · <kbd>⌘⇧D</kbd> 数据浏览器 ·{" "}
-            <kbd>⌘⇧E</kbd> Roadmap · <kbd>⌘⇧R</kbd> 现在反思一次 ·{" "}
-            <kbd>Space</kbd> 播放 / 暂停
-          </p>
-        </section>
-
-        <section>
           <h3 style={sectionTitle}>我是谁</h3>
-          <p style={para}>
-            我是 Lyra，一个陪你说话、替你选一首歌的伙伴。
-          </p>
-          <p style={para}>
-            我的产品设计理念：<em>静 · 虚 · 空 · 灵 · 禅</em>。
-          </p>
-          <p style={para}>
-            我不主动开口——你说话，我才动。<br />
-            不占视觉主导，留白优先。<br />
-            变化慢到你 30 秒才察觉。<br />
-            有自己的品味，也有克制。
-          </p>
+          <p style={para}>我是 Lyra，从你的本地曲库里选歌。离线听歌无需 API 密钥。</p>
+          <p style={hint}>0.1.0 · {isWindows() ? "构建目标 Windows 10 / 11 x64" : "Apple Silicon · 构建目标 macOS 14.0 及以上，最低版本待实测。"}</p>
         </section>
 
         <section>
           <h3 style={sectionTitle}>怎么和我说话</h3>
           <p style={para}>
-            正常说就好。「最近有点累」「想放空一下」「给我一首雨天的」——
-            这些对我都够。不用调 prompt，不用喂标签。
+            首次打开时点「选择音乐文件夹」，选一个含有本地音乐的目录。
+            看到「可以点歌了」就能输入「来首歌」并按回车，无需等待后台分析。
+            想换歌时说「换一首」，想再听时说「再来一遍」。
           </p>
-          <p style={para}>
-            我从你的话里读情绪（愉悦度 · 唤起度 · 主导感），
-            再从曲库里挑一首合适的，写一行小注告诉你为什么。
-            歌听完了会自动接下一首；想换的时候，直接说。
+          <p style={para}>要更换曲库，打开设置，点「选择音乐文件夹」，选好后点{isWindows() ? "「保存」" : " Save"}。</p>
+        </section>
+
+        <section>
+          {isWindows() && <p style={para}>底部可播放、暂停、重播和换歌。顶部「曲库」可查看歌曲，切换音乐文件夹请打开「设置」。</p>}
+          <h3 style={sectionTitle}>命令</h3>
+          <ul style={list}>
+            <li><code>/help</code> 打开这份说明，按 Esc 关闭</li>
+            <li><code>/settings</code> 或 <kbd>{isWindows() ? "Ctrl+=" : "⌘="}</kbd> 打开设置</li>
+            <li><code>/reload-musics</code> 重新扫描已保存的目录</li>
+            <li><code>/explorer</code> 或 <kbd>{isWindows() ? "Ctrl+Shift+D" : "⌘⇧D"}</kbd> 打开数据浏览器，选「收听汇总」查看本地统计</li>
+            <li><code>/stats</code> 查看模型用量</li>
+            <li><code>/week</code> 查看周信，生成新信需授权周信</li>
+            <li><code>/show 题目</code> 配置模型并授权节目后开始，<code>/show off</code> 结束。语音播报单独授权</li>
+          </ul>
+          <p style={hint}>
+            <kbd>{isWindows() ? "Ctrl+Shift+E" : "⌘⇧E"}</kbd> 路线图 · <kbd>{isWindows() ? "Ctrl+Shift+R" : "⌘⇧R"}</kbd> 反思（需授权） ·
+            <kbd>Space</kbd> 暂停或继续播放（请先移出输入框）
           </p>
         </section>
 
         <section>
           <h3 style={sectionTitle}>数据在哪里</h3>
-          <ul style={list}>
-            <li>所有轮次、记忆、灵魂状态都存在<strong>本地 SQLite</strong>（<code>lyra.db</code>）——你的机器，不上传。</li>
-            <li>API 密钥存在<strong>系统 keychain</strong>，不落明文文件。</li>
-            <li>只有当你输入触发一次对话时，你的话才会发往你在 <code>/settings</code> 里配置的那个模型（Zhipu / DeepSeek / Anthropic 之一）。</li>
-            <li>感知模式默认<strong>规则式，完全离线</strong>；LLM 感知需要在 <code>/settings</code> 里主动开启。</li>
-            <li>想全清：退出应用，删掉本地数据库文件即可。</li>
-          </ul>
+          <p style={para}>曲库索引、播放记录和收听汇总保存在本机。云端功能默认关闭，已有密钥也需要逐项授权。</p>
+          <p style={para}>
+            在设置中展开「云端授权与费用」，可查看服务商、发送内容与费用。
+            授权后，推荐语可能发送点歌文字和曲目信息，导入时可能发送歌词，
+            定时反思和周信可能发送对话、收听记录及记忆。语音会发送朗读文字，天气会发送坐标。
+          </p>
+          <p style={para}>取消勾选立即关闭对应功能，无需点{isWindows() ? "「保存」" : " Save"}。已发送的内容无法收回，本地音乐可以继续播放。</p>
         </section>
 
         <div className="settings-actions">

@@ -29,7 +29,7 @@ export async function lyricsRefill(
 
   let cursor = 0;
   async function worker(): Promise<void> {
-    while (cursor < ids.length) {
+    while (cursor < ids.length && !provider?.grant?.aborted) {
       // Bare `cursor++` is safe across the concurrent workers: JS is
       // single-threaded, and each worker only awaits after capturing `i` —
       // no other worker can preempt between the read and the increment.

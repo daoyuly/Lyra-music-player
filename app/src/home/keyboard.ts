@@ -30,6 +30,9 @@ function isEditingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   return (
+    tag === "BUTTON" ||
+    tag === "SELECT" ||
+    tag === "SUMMARY" ||
     tag === "INPUT" ||
     tag === "TEXTAREA" ||
     target.isContentEditable

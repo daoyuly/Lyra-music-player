@@ -10,18 +10,19 @@ type PlaybackRow = {
   artist: string | null;
   album: string | null;
   duration_ms: number | null;
+  content_hash: string | null;
 };
 
-const COLUMNS = "turn_id, started_at, track_id, path, title, artist, album, duration_ms";
+const COLUMNS = "turn_id, started_at, track_id, path, title, artist, album, duration_ms, content_hash";
 
 export async function record(event: PlaybackEvent): Promise<void> {
   const { turnId, startedAt, identity } = event;
   const db = await getDb();
   await db.execute(
-    `INSERT INTO playback_events (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO playback_events (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(turn_id) DO NOTHING`,
     [turnId, startedAt, identity.trackId, identity.path, identity.title, identity.artist,
-      identity.album, identity.durationMs],
+      identity.album, identity.durationMs, identity.contentHash ?? null],
   );
 }
 
@@ -49,6 +50,7 @@ function decodeRows(rows: PlaybackRow[]): PlaybackEvent[] {
     startedAt: row.started_at,
     identity: {
       trackId: row.track_id,
+      contentHash: row.content_hash ?? null,
       path: row.path,
       title: row.title,
       artist: row.artist,

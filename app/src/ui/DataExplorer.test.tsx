@@ -140,3 +140,25 @@ describe("DataExplorer", () => {
     expect(screen.getByText(/420ms/)).toBeInTheDocument();
   });
 });
+
+vi.mock("../db/repo/productEventsRepo", () => ({
+  listeningHistory: vi.fn(async () => []),
+  listRecent: vi.fn(async () => []),
+}));
+
+it("shows an opt-in manual report with empty denominators and a local installation date override", async () => {
+  const fetchMock = vi.fn();
+  vi.stubGlobal("fetch", fetchMock);
+  try {
+    render(<DataExplorer open={true} onClose={() => {}} />);
+    fireEvent.click(screen.getByText("收听汇总"));
+    const report = await screen.findByLabelText("可手抄汇总");
+    expect(report.textContent).toMatch(/累计早跳率\s*暂无数据/);
+    expect(report.textContent).toMatch(/累计条件违背率\s*暂无数据/);
+    fireEvent.change(screen.getByLabelText("开始安装日期"), { target: { value: "2023-03-01" } });
+    expect(report.textContent).toContain("2023-03-22 至 2023-03-28");
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

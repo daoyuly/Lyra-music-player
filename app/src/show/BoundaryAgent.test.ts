@@ -49,7 +49,7 @@ describe("assignShowTones", () => {
 
 describe("BoundaryAgent", () => {
   it("rewrites lines from the song detail and the assigned color", async () => {
-    const chat = vi.fn(async () => ({
+    const chat = vi.fn(async (..._args: Parameters<ModelProvider["chat"]>) => ({
       content: JSON.stringify({
         beats: [
           {

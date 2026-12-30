@@ -16,19 +16,21 @@ export function inSleepWindow(now: Date): boolean {
  * — the hour it names would be wrong by then. All three come in through `post`.
  */
 export class AirDesk {
-  private held: Bulletin[] = [];
+  private held: { bulletin: Bulletin; grant?: AbortSignal }[] = [];
 
   constructor(
     private readonly air: (bulletin: Bulletin) => Promise<void>,
     private readonly clock: () => Date = () => new Date(),
+    private readonly permission?: () => AbortSignal,
   ) {}
 
   post(bulletin: Bulletin): void {
-    if (bulletin.lines.length === 0) return;
+    const grant = this.permission?.();
+    if (grant?.aborted || bulletin.lines.length === 0) return;
     if (inSleepWindow(this.clock())) {
       // A chime says the hour. Saying it after dawn would name the wrong one.
       if (bulletin.occasion === "chime") return;
-      this.held.push(bulletin);
+      this.held.push({ bulletin, grant });
       if (this.held.length > HELD_LIMIT) this.held.shift();
       return;
     }
@@ -40,7 +42,8 @@ export class AirDesk {
     if (inSleepWindow(now) || this.held.length === 0) return;
     const due = this.held;
     this.held = [];
-    for (const bulletin of due) {
+    for (const { bulletin, grant } of due) {
+      if (grant?.aborted) continue;
       void this.air(bulletin).catch(() => {});
     }
   }

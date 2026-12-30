@@ -43,7 +43,7 @@ describe("ZhipuProvider", () => {
     expect(new ZhipuProvider({ apiKey: "x" }).id).toBe("zhipu");
   });
 
-  it("posts to open.bigmodel.cn /api/paas/v4/chat/completions with Bearer auth", async () => {
+  it("posts to open.bigmodel.cn /api/coding/paas/v4/chat/completions with Bearer auth", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({
@@ -55,14 +55,21 @@ describe("ZhipuProvider", () => {
     const res = await p.chat([{ role: "user", content: "hi" }]);
 
     const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("https://open.bigmodel.cn/api/paas/v4/chat/completions");
+    expect(url).toBe("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions");
     expect((init as any).headers["authorization"]).toBe("Bearer sk-zp");
     const body = JSON.parse((init as any).body);
-    expect(body.model).toBe("glm-5.2");
+    expect(body.model).toBe("glm-5.3-flash");
     expect(body.messages).toEqual([{ role: "user", content: "hi" }]);
 
     expect(res.content).toBe("你好");
     expect(res.usage).toEqual({ input_tokens: 5, output_tokens: 2 });
+  });
+
+  it("rejects a provider error even with HTTP success", async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({
+      error: { code: 1113, message: "quota" },
+    }) });
+    await expect(new ZhipuProvider({ apiKey: "x" }).chat([])).rejects.toThrow("Zhipu 1113");
   });
 
   it("preserves system role inline in messages (Zhipu uses OpenAI-compat)", async () => {
@@ -95,7 +102,7 @@ describe("ZhipuProvider", () => {
     expect(body.response_format).toEqual({ type: "json_object" });
   });
 
-  it("forwards enable_thinking:false to disable GLM-5.x reasoning phase", async () => {
+  it("maps enable_thinking:false to thinking effort 'low' (glm-5.3 always thinks)", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ choices: [{ message: { content: '{"ok":1}' } }] }),
@@ -103,10 +110,11 @@ describe("ZhipuProvider", () => {
     const p = new ZhipuProvider({ apiKey: "x" });
     await p.chat([{ role: "user", content: "hi" }], { enable_thinking: false });
     const body = JSON.parse((fetchMock.mock.calls[0][1] as any).body);
-    expect(body.enable_thinking).toBe(false);
+    expect(body.thinking).toEqual({ type: "enabled", effort: "low" });
+    expect("enable_thinking" in body).toBe(false);
   });
 
-  it("omits enable_thinking when caller does not set it", async () => {
+  it("defaults thinking effort to 'low' when caller does not set it", async () => {
     fetchMock.mockResolvedValueOnce({
       ok: true,
       json: async () => ({ choices: [{ message: { content: "ok" } }] }),
@@ -114,7 +122,7 @@ describe("ZhipuProvider", () => {
     const p = new ZhipuProvider({ apiKey: "x" });
     await p.chat([{ role: "user", content: "hi" }]);
     const body = JSON.parse((fetchMock.mock.calls[0][1] as any).body);
-    expect("enable_thinking" in body).toBe(false);
+    expect(body.thinking).toEqual({ type: "enabled", effort: "low" });
   });
 
   it("omits response_format when caller does not set it", async () => {
@@ -191,7 +199,7 @@ describe("ZhipuProvider", () => {
       expect(chunks[chunks.length - 1]).toEqual({ type: "stop", reason: "tool_use" });
     });
 
-    it("when opts.tools is non-empty: first chunk is warning and request body has enable_thinking:false", async () => {
+    it("when opts.tools is non-empty: first chunk is warning and request body has thinking effort 'low'", async () => {
       const sseLines = [
         `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}`,
       ];
@@ -211,16 +219,16 @@ describe("ZhipuProvider", () => {
       // First emitted chunk must be the warning
       expect(chunks[0]).toEqual({
         type: "warning",
-        message: "Zhipu: enable_thinking forced to false because tools were requested",
+        message: "Zhipu: thinking effort forced to 'low' because tools were requested",
       });
 
-      // Request body must have enable_thinking:false
+      // Request body must have thinking effort 'low'
       const body = JSON.parse((fetchMock.mock.calls[0][1] as any).body);
-      expect(body.enable_thinking).toBe(false);
+      expect(body.thinking).toEqual({ type: "enabled", effort: "low" });
       expect(body.tools).toBeDefined();
     });
 
-    it("does NOT emit warning and does NOT set enable_thinking when no tools", async () => {
+    it("does NOT emit warning and defaults thinking effort to 'low' when no tools", async () => {
       const sseLines = [
         `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: null }] })}`,
         `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}`,
@@ -237,7 +245,7 @@ describe("ZhipuProvider", () => {
 
       expect(chunks.some((c) => c.type === "warning")).toBe(false);
       const body = JSON.parse((fetchMock.mock.calls[0][1] as any).body);
-      expect("enable_thinking" in body).toBe(false);
+      expect(body.thinking).toEqual({ type: "enabled", effort: "low" });
     });
 
     it("emits error chunk then stop:error on non-ok HTTP response", async () => {

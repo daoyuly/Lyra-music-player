@@ -1,3 +1,4 @@
+import { setAllowed } from "../privacy/consent";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Mock all dependencies before importing trigger
@@ -41,6 +42,8 @@ vi.mock("./apply", async (importOriginal) => {
 });
 
 import { readMemoryFile, writeMemoryFile } from "../memory/fileIO";
+import { getMemoryContext, setMemoryContext } from "../memory/context";
+import { EMPTY_MEMORY } from "../memory/parser";
 import { listRecentTurns } from "../db/repo/turnRepo";
 import { ReflectAgent } from "./ReflectAgent";
 import { reflectNow } from "./trigger";
@@ -55,8 +58,10 @@ const MOCK_RESULT: ReflectResult = {
   dreamNarrative: "Floating through jazz clubs.",
 };
 
-beforeEach(() => {
+beforeEach(async () => {
+  await setAllowed("reflect", true);
   vi.clearAllMocks();
+  setMemoryContext(EMPTY_MEMORY);
 });
 
 describe("reflectNow", () => {
@@ -77,10 +82,25 @@ describe("reflectNow", () => {
     expect(listRecentTurns).toHaveBeenCalledWith(30);
     expect(mockRun).toHaveBeenCalledOnce();
     expect(writeMemoryFile).toHaveBeenCalledOnce();
+    expect(getMemoryContext().livingPortrait).toBe(MOCK_RESULT.livingPortrait);
+    expect(getMemoryContext().topFacts.map((f) => f.conclusion)).toContain("user likes jazz");
 
     // Verify return value
     expect(result.appliedFacts).toBe(2);
     expect(result.dreamAdded).toBe(true);
+  });
+
+  it("keeps the previous context if persisting the reflection fails", async () => {
+    setMemoryContext({ ...EMPTY_MEMORY, livingPortrait: { paragraphs: ["Previous portrait"] } });
+    vi.mocked(readMemoryFile).mockResolvedValue("");
+    vi.mocked(listRecentTurns).mockResolvedValue([]);
+    vi.mocked(writeMemoryFile).mockRejectedValueOnce(new Error("disk full"));
+    (ReflectAgent as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      run: vi.fn().mockResolvedValue(MOCK_RESULT),
+    }));
+
+    await expect(reflectNow()).rejects.toThrow("disk full");
+    expect(getMemoryContext()).toMatchObject({ livingPortrait: "Previous portrait", topFacts: [] });
   });
 
   it("passes recentTurns and parsed memory into agent.run", async () => {
@@ -126,4 +146,16 @@ describe("reflectNow", () => {
     const result = await reflectNow();
     expect(result.appliedFacts).toBe(0);
   });
+});
+
+it("discards queued reflection after revocation even if granted again", async () => {
+  vi.mocked(readMemoryFile).mockImplementationOnce(async () => {
+    await setAllowed("reflect", false);
+    await setAllowed("reflect", true);
+    return "";
+  });
+  vi.mocked(listRecentTurns).mockResolvedValueOnce([]);
+  await expect(reflectNow()).rejects.toMatchObject({ name: "AbortError" });
+  expect(ReflectAgent).not.toHaveBeenCalled();
+  expect(writeMemoryFile).not.toHaveBeenCalled();
 });

@@ -1,24 +1,11 @@
-// reloadLibrary — /reload-musics command backend.
-//
-// Wipes library_tracks (+ derived features and lyrics embeddings) then
-// re-imports from the configured root path. Motivation: files renamed on
-// disk after the initial import leave stale paths in library_tracks;
-// playback then fails with "io: No such file or directory (os error 2)".
-// A full reload rebuilds the path index from ground truth.
-//
-// Note: library_features / library_lyrics_embeddings declare
-// `ON DELETE CASCADE` on track_id, but tauri-plugin-sql leaves the
-// SQLite `foreign_keys` pragma OFF by default — so we delete children
-// explicitly before parents rather than relying on cascade.
-
-import { stopPlayback } from "../audio/player";
-import { getDb } from "../db/client";
+// /reload-musics reconciles the configured directory in place. Do not stop
+// playback or clear the previous index while checking filesystem access.
 import { importLibrary } from "./libraryScan";
 import { getSecret, SECRET_KEYS } from "../settings/secrets";
 
 export type ReloadProgress =
   | { kind: "starting" }
-  | { kind: "clearing" }
+  | { kind: "empty" }
   | { kind: "scanning" }
   | { kind: "done"; imported: number; pruned: number }
   | { kind: "no-root" }
@@ -34,22 +21,12 @@ export async function reloadLibrary(
 
   emit({ kind: "starting" });
 
-  const root = await getSecret(SECRET_KEYS.libraryRootPath);
-  if (!root) return emit({ kind: "no-root" });
-
   try {
-    // Stop any active playback first — the sink holds an open File handle
-    // for the current track, and we're about to remove its DB row.
-    await stopPlayback().catch(() => {});
-
-    emit({ kind: "clearing" });
-    const db = await getDb();
-    await db.execute("DELETE FROM library_lyrics_embeddings");
-    await db.execute("DELETE FROM library_features");
-    await db.execute("DELETE FROM library_tracks");
-
+    const root = await getSecret(SECRET_KEYS.libraryRootPath);
+    if (!root) return emit({ kind: "no-root" });
     emit({ kind: "scanning" });
-    const { imported, pruned } = await importLibrary(root);
+    const { imported, pruned, empty } = await importLibrary(root);
+    if (empty) return emit({ kind: "empty" });
     return emit({ kind: "done", imported, pruned });
   } catch (err) {
     return emit({

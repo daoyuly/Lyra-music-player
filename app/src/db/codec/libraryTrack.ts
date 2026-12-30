@@ -3,6 +3,7 @@ import type { LibraryTrack, SongOrigin } from "../../types";
 export type LibraryTrackRow = {
   id: string;
   path: string;
+  content_hash: string | null;
   origin: SongOrigin;
   title: string | null;
   artist: string | null;
@@ -16,6 +17,7 @@ export function toRow(t: LibraryTrack): LibraryTrackRow {
   return {
     id: t.id,
     path: t.path,
+    content_hash: t.content_hash ?? null,
     origin: t.origin,
     title: t.title ?? null,
     artist: t.artist ?? null,
@@ -33,6 +35,7 @@ export function fromRow(r: LibraryTrackRow): LibraryTrack {
     origin: r.origin,
     added_at: r.added_at,
   };
+  if (r.content_hash) t.content_hash = r.content_hash;
   if (r.title !== null) t.title = r.title;
   if (r.artist !== null) t.artist = r.artist;
   if (r.album !== null) t.album = r.album;

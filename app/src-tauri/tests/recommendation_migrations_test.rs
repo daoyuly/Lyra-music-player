@@ -57,6 +57,39 @@ fn upgrades_old_library_without_counting_previews_or_losing_plays_on_rescan() {
             .await
             .unwrap();
 
+        sqlx::raw_sql(
+            r#"UPDATE playback_events SET started_at = 123 WHERE turn_id = 'played';
+               INSERT INTO dialogue_turns VALUES
+               ('late', 110, '{}', '{"song_id":"a"}', '{"behavioral":{"completed":true}}', '{}', '{}'),
+               ('invalid', 111, '{}', '{"song_id":"a"}', 'bad JSON', '{}', '{}');"#,
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../migrations/015_content_hash.sql"))
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "UPDATE library_tracks SET content_hash = 'first' WHERE id = 'a';
+             INSERT INTO playback_events (turn_id, started_at, track_id) VALUES ('cached', 124, 'a');
+             UPDATE library_tracks SET content_hash = 'second' WHERE id = 'a';",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let snapshots: Vec<(String, i64, String)> = sqlx::query_as(
+            "SELECT turn_id, started_at, content_hash FROM playback_events WHERE track_id = 'a' ORDER BY turn_id",
+        ).fetch_all(&mut db).await.unwrap();
+        assert_eq!(
+            snapshots,
+            vec![
+                ("cached".into(), 124, "first".into()),
+                ("late".into(), 110, "first".into()),
+                ("played".into(), 123, "first".into()),
+            ]
+        );
+
         let version: i64 = sqlx::query_scalar("SELECT analysis_version FROM library_features")
             .fetch_one(&mut db)
             .await
@@ -84,6 +117,8 @@ fn upgrades_old_library_without_counting_previews_or_losing_plays_on_rescan() {
         assert_eq!(
             remembered,
             vec![
+                ("cached".into(), None),
+                ("late".into(), Some("/a".into())),
                 ("played".into(), Some("/a".into())),
                 ("progress".into(), None)
             ],

@@ -4,6 +4,7 @@ import type { LibraryTrack } from "../../types";
 
 const sample: LibraryTrack = {
   id: "track-01",
+  content_hash: "a".repeat(64),
   path: "/Users/x/Music/song.mp3",
   origin: "local",
   title: "Nuvole Bianche",

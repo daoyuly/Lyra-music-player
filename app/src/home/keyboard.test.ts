@@ -137,3 +137,18 @@ describe("bindGlobalKeys", () => {
     off();
   });
 });
+
+it.each(["button", "select", "summary"])("preserves native Space actions on %s", tag => {
+  const onTogglePlayback = vi.fn();
+  const unbind = bindGlobalKeys({ onTogglePlayback, onOpenSettings: vi.fn() });
+  const control = document.body.appendChild(document.createElement(tag));
+  try {
+    const key = new KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    control.dispatchEvent(key);
+    expect(key.defaultPrevented).toBe(false);
+    expect(onTogglePlayback).not.toHaveBeenCalled();
+  } finally {
+    control.remove();
+    unbind();
+  }
+});

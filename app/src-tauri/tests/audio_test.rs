@@ -266,3 +266,36 @@ fn superseding_play_file_suppresses_old_completion_callback() {
     assert_eq!(*new_completed.lock().unwrap(), Some(new_id));
     assert!(!*old_fired.lock().unwrap());
 }
+
+#[test]
+fn progress_counts_rendered_frames_and_is_scoped_to_playback() {
+    let player = AudioPlayer::new().unwrap();
+    assert!(player.progress().is_none());
+    let path = fixture("silence_1s.wav");
+    let first = player.play_file(&path, None, noop_complete).unwrap();
+    for _ in 0..100 {
+        if player.progress().unwrap().ms >= 50 { break; }
+        sleep(Duration::from_millis(10));
+    }
+    player.pause();
+    // Let rodio process its pause command at the next audio block.
+    sleep(Duration::from_millis(100));
+    let paused = player.progress().unwrap();
+    assert_eq!(paused.id, first);
+    assert!((50..1000).contains(&paused.ms));
+    sleep(Duration::from_millis(200));
+    assert_eq!(player.progress().unwrap().ms, paused.ms);
+    player.resume();
+    for _ in 0..200 {
+        if player.progress().unwrap().ms == 1000 { break; }
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(player.progress().unwrap().ms, 1000);
+    let second = player.play_file(&path, None, noop_complete).unwrap();
+    let fresh = player.progress().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(fresh.id, second);
+    assert!(fresh.ms < 1000);
+    player.stop();
+    assert!(player.progress().is_none());
+}

@@ -48,7 +48,7 @@ function parseSalientMoments(lines: string[]): SalientMoment[] {
   while (i < lines.length) {
     const line = lines[i];
     // Header line: - **TIMESTAMP** [tags...]
-    const headerMatch = /^-\s+\*\*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})\*\*(.*)$/.exec(
+    const headerMatch = /^-\s+\*\*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)\*\*(.*)$/.exec(
       line
     );
     if (headerMatch) {

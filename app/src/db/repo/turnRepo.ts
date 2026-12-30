@@ -97,3 +97,13 @@ export async function countTurns(): Promise<number> {
   );
   return rows[0]?.n ?? 0;
 }
+
+/** Only patch the note. An async explanation must never overwrite listening progress. */
+export async function setRationale(id: string, rationale: string): Promise<void> {
+  const db = await getDb();
+  await db.execute(
+    `UPDATE dialogue_turns SET agent_response_json = json_set(agent_response_json, '$.rationale', ?)
+     WHERE id = ?`,
+    [rationale, id],
+  );
+}

@@ -117,7 +117,7 @@ export async function lyraHttp(
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     const msg = err instanceof Error ? err.message : String(err);
     // Rust command failed after IPC — do not mask with WebView fetch.
-    if (/http_fetch/i.test(msg)) {
+    if (/http_fetch/i.test(msg) || (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window)) {
       lyraLog("llm", "error", "rust fetch failed", {
         via: "rust",
         host,
