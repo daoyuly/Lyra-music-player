@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
   push:
     branches: [ci/lyra-windows-acceptance]
+    paths:
+      - 'app/**'
+      - '!app/scripts/windows-*'
+      - '.gitattributes'
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   package:
@@ -56,3 +61,7 @@ jobs:
       - name: Native tests without speakers
         if: always()
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib --test audio_features_test --test secrets_test --test library_scan_test --test recommendation_migrations_test --test weekly_test
+
+  acceptance:
+    needs: package
+    uses: ./.github/workflows/windows-acceptance.yml

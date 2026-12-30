@@ -1,0 +1,87 @@
+name: Windows installer acceptance
+
+on:
+  workflow_call:
+  push:
+    branches: [ci/lyra-windows-acceptance]
+    paths:
+      - 'app/scripts/windows-*'
+      - '.github/workflows/windows-acceptance.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  installed:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # For test-only edits, reuse a build from the same branch and identical app sources.
+      - name: Select installer
+        id: source
+        uses: actions/github-script@v7
+        with:
+          script: |
+            if (context.workflow === 'Windows x64 installer') {
+              core.setOutput('run', context.runId)
+              return
+            }
+            const {data} = await github.rest.actions.listArtifactsForRepo({
+              ...context.repo, name: 'Lyra-Windows-x64', per_page: 50
+            })
+            for (const a of data.artifacts) {
+              const run = a.workflow_run
+              if (a.expired || run?.head_branch !== 'ci/lyra-windows-acceptance' ||
+                  run.head_repository_id !== context.payload.repository.id) continue
+              const same = await exec.exec('git', ['diff','--quiet',run.head_sha,'HEAD','--','app',':(exclude)app/scripts', '.gitattributes'], {ignoreReturnCode:true})
+              if (same === 0) {
+                core.notice('Using installer from run ' + run.id)
+                core.setOutput('run', run.id)
+                return
+              }
+            }
+            core.setFailed('No matching Windows package. Run Windows x64 installer first.')
+      - uses: actions/download-artifact@v4
+        with:
+          name: Lyra-Windows-x64
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run }}
+          path: ${{ runner.temp }}/installer
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Prepare WebView2 probe
+        run: |
+          $dir = "$env:RUNNER_TEMP\probe"
+          New-Item -Type Directory $dir | Out-Null
+          Copy-Item scripts/windows-playback.mjs $dir
+          npm install --prefix $dir --no-audit --no-fund --ignore-scripts playwright-core@1.56.1
+      - name: Prepare Windows playback endpoint
+        env:
+          LYRA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          try {
+            ./scripts/windows-audio.ps1
+            Write-Host "::notice::PASS audio endpoints $([RunnerAudio]::waveOutGetNumDevs())"
+          } catch {
+            Write-Host "::error::Audio line $($_.InvocationInfo.ScriptLineNumber): $($_.Exception.Message)"
+            throw
+          }
+      - name: Install, launch, import, play, restart and uninstall
+        env:
+          LYRA_REPORT: ${{ runner.temp }}/lyra-report
+        run: ./scripts/windows-install.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Windows-playback-evidence
+          path: ${{ runner.temp }}/lyra-report
