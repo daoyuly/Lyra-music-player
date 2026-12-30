@@ -25,6 +25,7 @@ try {
     $bytes = [IO.File]::ReadAllBytes($exe)
     if ([BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes,60)+4) -ne 0x8664) { throw 'Expected AMD64' }
     Write-Host '::notice::PASS NSIS silent installation and AMD64 executable'
+    $rule = New-NetFirewallRule -DisplayName 'Lyra acceptance offline' -Program $exe -Direction Outbound -Action Block -Profile Any
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --disable-gpu'
     $env:WEBVIEW2_USER_DATA_FOLDER = "$env:RUNNER_TEMP\lyra-webview"
     $app = Start-Process $exe -PassThru
@@ -41,6 +42,7 @@ try {
     throw
 } finally {
     Stop-TestPlayer
+    if ($rule) { Remove-NetFirewallRule -Name $rule.Name }
     if (Test-Path $remove) {
         Run-Setup $remove '/S'
         for ($i = 0; $i -lt 30 -and (Test-Path $exe); $i++) { Start-Sleep 1 }

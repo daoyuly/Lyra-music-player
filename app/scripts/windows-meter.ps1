@@ -35,11 +35,19 @@ public class RenderMeter {
 $meter = [RenderMeter]::new()
 $probe = Start-Process node -ArgumentList "$env:RUNNER_TEMP\probe\windows-playback.mjs" -NoNewWindow -PassThru
 $peak = 0
+$quiet = 0
+$samples = 0
 $marker = "$env:RUNNER_TEMP\measure-tone"
 while (-not $probe.WaitForExit(40)) {
+    if (Test-Path "$marker-paused") {
+        $quiet = [Math]::Max([double]$quiet, [double]$meter.Peak())
+        $samples++
+    }
     if (Test-Path $marker) { $peak = [Math]::Max([double]$peak, [double]$meter.Peak()) }
 }
 if ($probe.ExitCode -ne 0) { throw 'Playback probe failed' }
-if ($peak -le 0) { throw 'No signal at the default Windows playback endpoint' }
-Write-Host "::notice::PASS Windows render endpoint peak $peak during local playback"
-"peak=$peak" | Set-Content "$env:LYRA_REPORT\endpoint.txt"
+if ($samples -lt 3 -or $peak -le 0.0001 -or $peak -le 5 * $quiet) {
+    throw "Inconclusive Windows audio measurement: playing=$peak paused=$quiet samples=$samples"
+}
+Write-Host "::notice::PASS Windows render endpoint playing=$peak paused=$quiet"
+"playing=$peak paused=$quiet" | Set-Content "$env:LYRA_REPORT\endpoint.txt"
