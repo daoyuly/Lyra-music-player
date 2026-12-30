@@ -151,6 +151,8 @@ try {
     await sleep(250);
     const paused = await progress();
     assert.equal(paused.id, first.id);
+    // Let queued WASAPI buffers drain before measuring sustained silence.
+    await sleep(1500);
     const silent = marker + "-paused";
     await writeFile(silent, "1");
     await sleep(800);
