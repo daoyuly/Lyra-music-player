@@ -36,18 +36,21 @@ $meter = [RenderMeter]::new()
 $probe = Start-Process node -ArgumentList "$env:RUNNER_TEMP\probe\windows-playback.mjs" -NoNewWindow -PassThru
 $peak = 0
 $quiet = 0
-$samples = 0
+$paused = [Collections.Generic.List[double]]::new()
 $marker = "$env:RUNNER_TEMP\measure-tone"
 while (-not $probe.WaitForExit(40)) {
     if (Test-Path "$marker-paused") {
-        $quiet = [Math]::Max([double]$quiet, [double]$meter.Peak())
-        $samples++
+        $paused.Add($meter.Peak())
     }
     if (Test-Path $marker) { $peak = [Math]::Max([double]$peak, [double]$meter.Peak()) }
 }
 if ($probe.ExitCode -ne 0) { throw 'Playback probe failed' }
-if ($samples -lt 3 -or $peak -le 0.0001 -or $peak -le 5 * $quiet) {
-    throw "Inconclusive Windows audio measurement: playing=$peak paused=$quiet samples=$samples"
+$samples = $paused.Count
+if ($samples -lt 30) { throw 'Insufficient pause samples' }
+$quiet = ($paused | Select-Object -Last 20 | Measure-Object -Maximum).Maximum
+$trace = "playing=$peak pauseStart=$($paused[0]) pauseMid=$($paused[[int]($samples/2)]) pauseFinalMax=$quiet samples=$samples"
+if ( $peak -le 0.0001 -or $peak -le 5 * $quiet) {
+    throw "Inconclusive Windows audio measurement: $trace"
 }
-Write-Host "::notice::PASS Windows render endpoint playing=$peak paused=$quiet"
-"playing=$peak paused=$quiet" | Set-Content "$env:LYRA_REPORT\endpoint.txt"
+Write-Host "::notice::PASS Windows render endpoint $trace"
+$trace | Set-Content "$env:LYRA_REPORT\endpoint.txt"

@@ -151,11 +151,10 @@ try {
     await sleep(250);
     const paused = await progress();
     assert.equal(paused.id, first.id);
-    // Let queued WASAPI buffers drain before measuring sustained silence.
-    await sleep(1500);
+    // Endpoint peak meters decay after the sink stops. Sample the decay too.
     const silent = marker + "-paused";
     await writeFile(silent, "1");
-    await sleep(800);
+    await sleep(6500);
     await unlink(silent);
     assert.deepEqual(await progress(), paused);
     pass(`held at ${paused.ms} ms`);
