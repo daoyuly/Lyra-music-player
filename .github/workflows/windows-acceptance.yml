@@ -2,15 +2,9 @@ name: Windows installer acceptance
 
 on:
   workflow_call:
-  push:
-    branches: [ci/lyra-windows-acceptance]
-    paths:
-      - 'app/scripts/windows-*'
-      - '.github/workflows/windows-acceptance.yml'
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   installed:
@@ -23,38 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
           persist-credentials: false
-      # For test-only edits, reuse a build from the same branch and identical app sources.
-      - name: Select installer
-        id: source
-        uses: actions/github-script@v8
-        with:
-          script: |
-            if (context.workflow === 'Windows x64 installer') {
-              core.setOutput('run', context.runId)
-              return
-            }
-            const {data} = await github.rest.actions.listArtifactsForRepo({
-              ...context.repo, name: 'Lyra-Windows-x64', per_page: 50
-            })
-            for (const a of data.artifacts) {
-              const run = a.workflow_run
-              if (a.expired || run?.head_branch !== 'ci/lyra-windows-acceptance' ||
-                  run.head_repository_id !== context.payload.repository.id) continue
-              const same = await exec.exec('git', ['diff','--quiet',run.head_sha,'HEAD','--','app',':(exclude)app/scripts', '.gitattributes'], {ignoreReturnCode:true})
-              if (same === 0) {
-                core.notice('Using installer from run ' + run.id)
-                core.setOutput('run', run.id)
-                return
-              }
-            }
-            core.setFailed('No matching Windows package. Run Windows x64 installer first.')
       - uses: actions/download-artifact@v7
         with:
           name: Lyra-Windows-x64
-          github-token: ${{ github.token }}
-          run-id: ${{ steps.source.outputs.run }}
           path: ${{ runner.temp }}/installer
       - uses: actions/setup-node@v6
         with:

@@ -6,12 +6,10 @@ on:
     branches: [ci/lyra-windows-acceptance]
     paths:
       - 'app/**'
-      - '!app/scripts/windows-*'
       - '.gitattributes'
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   package:
@@ -22,8 +20,8 @@ jobs:
         working-directory: app
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
       - uses: pnpm/action-setup@v4
@@ -31,7 +29,7 @@ jobs:
           version: 10.27.0
       - name: Prepare native toolchain
         run: rustup target add x86_64-pc-windows-msvc
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -49,7 +47,7 @@ jobs:
           if ($setup.Name -ne "Lyra_${version}_x64-setup.exe") { throw "Unexpected installer name $($setup.Name)" }
           $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($setup.Name)" | Set-Content "$($setup.FullName).sha256" -Encoding ascii
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Lyra-Windows-x64
           path: app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe*
